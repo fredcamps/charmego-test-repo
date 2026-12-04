@@ -101,6 +101,62 @@ needed before production, **P3** is an improvement.
 - [ ] **P3** A `schema_directory` setting to load per-store schema files at
       startup.
 
+## Web admin UI (web-ui/)
+
+Design: [docs/superpowers/specs/2026-12-04-web-ui-design.md](docs/superpowers/specs/2026-12-04-web-ui-design.md)
+(approved 2026-12-04).
+
+- [ ] **P2** gRPC-Web endpoint in the server (`web_port`,
+      `web_allowed_origins`), wrapping the existing `grpc.Server`.
+- [ ] **P2** `web-ui/` app (TypeScript, React, Vite): auth, databases,
+      stores and schemas, records, graph view, search, analytics, users and
+      grants.
+- [ ] **P3** A "who am I" RPC (username, superuser flag, grants), so
+      clients need not probe `ListUsers` to learn what they may do.
+- [ ] **P3** Batch editor in the UI (`DataService/Batch`).
+- [ ] **P3** Serve the built UI from the Go server (today it is hosted
+      separately).
+- [ ] **P3** A paged scan RPC: `Search` with empty text stops at 10000
+      records, so the UI can only show a sample of large graph stores.
+
+## Replication (read scaling)
+
+Goal: handle more load by running extra servers that each hold a full copy
+of the data. Replicas scale reads (`Get`, `Search`, `Count`, analytics);
+write capacity stays at one server. Proposed design, not yet approved:
+
+- **What is copied:** the whole server: every database with all its stores,
+  schemas, `catalog.json`, and users and grants (so one login works on any
+  server). Per-replica database selection is left out for now.
+- **Who writes:** one primary takes every write and all DDL/DCL. Replicas
+  are read-only and refuse writes with an error naming the primary.
+- **Change stream:** capture one ordered stream of committed changes at the
+  `store.Store` layer (`Apply` and single writes) plus catalog and auth
+  changes, instead of tailing each engine's own log (graph journal, vector
+  WAL). This also covers `hnsw` stores and graph stores with
+  `graph_journal = off`, which keep nothing on disk.
+- **Joining:** a new replica copies a snapshot of the primary's data, then
+  follows the change stream from the snapshot's position.
+
+Work items:
+
+- [ ] **P2** Decide on consistency: replicas lag the primary (usually by
+      milliseconds). Either accept stale reads, or add a way for a client to
+      wait until a replica has caught up with its own writes.
+- [ ] **P2** Unified, ordered change log with sequence numbers covering
+      store writes, catalog DDL, and users and grants.
+- [ ] **P2** Snapshot transfer for a new or far-behind replica (shares work
+      with backup and restore below).
+- [ ] **P2** Replication RPC (replica pulls or primary streams changes),
+      with replica authentication.
+- [ ] **P2** Read-only replica mode in the server: reject DML, DDL and DCL
+      with a status that names the primary.
+- [ ] **P2** Replication lag reporting (part of metrics and health checks).
+- [ ] **P3** Write scaling by placing databases on different primaries
+      (sharding): a separate project, only after read replicas exist.
+- Depends on TLS (Server section): replication traffic is unencrypted
+  without it.
+
 ## Not started
 
 - [ ] **P2** Backup and restore of a data directory or a single database.
@@ -108,9 +164,8 @@ needed before production, **P3** is an improvement.
 
 ## Repository and docs
 
-- [ ] **P2** Commit `data/.gitignore` (it ignores `databases/` and `*.json`,
-      so database files and password hashes stay out of git, but it is
-      untracked itself).
+- [x] Commit `data/.gitignore` (it ignores `databases/` and `*.json`,
+      so database files and password hashes stay out of git).
 - [ ] **P2** Rewrite `docs/README.md`: it documents a `core` package and
       `utils` functions that do not exist. Make it an index pointing to
       `docs/API.md` and `INTERNAL_PACKAGES.md`.
