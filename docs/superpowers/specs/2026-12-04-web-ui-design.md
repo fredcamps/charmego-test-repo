@@ -93,7 +93,7 @@ Three parts:
 
 1. **CharmeGo server additions:** a change feed and monitoring RPCs.
 2. **`charmego-webui`:** a new Go program in this repo
-   (`cmd/webui`, `internal/webui`).
+   (`web-ui/backend`, `web-ui/backend/webui`).
 3. **`web-ui/`:** the React app, served by the backend in production.
 
 ### 1. CharmeGo additions
@@ -231,14 +231,14 @@ service MonitorService {
 
 ### 2. `charmego-webui` (web backend)
 
-- **Run:** `go run ./cmd/webui`, configured by flags, each with an
+- **Run:** `go run ./web-ui/backend`, configured by flags, each with an
   environment variable fallback:
 
   | Flag | Environment variable | Default |
   |---|---|---|
   | `-listen` | `CHARMEGO_WEBUI_LISTEN` | `127.0.0.1:8080` |
   | `-charmego` | `CHARMEGO_WEBUI_UPSTREAM` | `127.0.0.1:9090` |
-  | `-static-dir` | `CHARMEGO_WEBUI_STATIC` | `web-ui/dist`; empty disables static serving |
+  | `-static-dir` | `CHARMEGO_WEBUI_STATIC` | `web-ui/frontend/dist`; empty disables static serving |
   | `-session-key` | `CHARMEGO_WEBUI_SESSION_KEY` | none |
   | `-tls-cert` / `-tls-key` | | none |
   | `-secure-cookie` | | on when TLS is set |
@@ -327,7 +327,7 @@ service MonitorService {
 
 - Vite, React and TypeScript, as in revision 1. TypeScript message types
   are generated from `charmego.proto` with buf (`@bufbuild/protoc-gen-es`)
-  and committed under `web-ui/src/gen/`. Requests and responses use the
+  and committed under `web-ui/frontend/src/gen/`. Requests and responses use the
   generated `toJson`/`fromJson`, so the app is typed end to end with no
   gRPC library in the browser.
 - **Live data:** one `EventSource` per tab, managed by a provider that
@@ -399,7 +399,7 @@ service MonitorService {
 
 ## Left to the builder
 
-- Package layout inside `internal/webui`, and where the broker lives (for
+- Package layout inside `web-ui/backend/webui`, and where the broker lives (for
   example a new `internal/changefeed`), as long as `store` does not import
   `catalog`.
 - How latency percentiles are computed (a fixed-bucket histogram per method

@@ -4,7 +4,7 @@
 
 **Goal:** A Go web backend that serves the React app, a JSON API for every CharmeGo RPC, encrypted cookie sessions, and live SSE events fanned out from CharmeGo `Watch`, `Stats` and `Health`.
 
-**Architecture:** `cmd/webui` runs `internal/webui`, an `http.Handler` holding one `*grpc.ClientConn` to CharmeGo. Sessions are stateless AES-256-GCM cookies carrying the user's own CharmeGo token. `/api/v1/rpc/<Service>/<Method>` resolves the method from the generated descriptors and invokes it with `protojson` bodies. `/api/v1/events` streams SSE; a hub shares one upstream `Watch` per (session token, database), one catalog feed per session, one `Stats` poll per superuser session, and one `Health` poll per instance.
+**Architecture:** `web-ui/backend` runs `web-ui/backend/webui`, an `http.Handler` holding one `*grpc.ClientConn` to CharmeGo. Sessions are stateless AES-256-GCM cookies carrying the user's own CharmeGo token. `/api/v1/rpc/<Service>/<Method>` resolves the method from the generated descriptors and invokes it with `protojson` bodies. `/api/v1/events` streams SSE; a hub shares one upstream `Watch` per (session token, database), one catalog feed per session, one `Stats` poll per superuser session, and one `Health` poll per instance.
 
 **Tech Stack:** Go 1.26 standard library (`net/http`, `crypto/aes`, `crypto/cipher`), grpc-go, `google.golang.org/protobuf` (`protojson`, `protoregistry`). No new dependency.
 
@@ -14,7 +14,9 @@
 
 ## Global Constraints
 
-- Flags and environment fallbacks exactly: `-listen`/`CHARMEGO_WEBUI_LISTEN` (`127.0.0.1:8080`), `-charmego`/`CHARMEGO_WEBUI_UPSTREAM` (`127.0.0.1:9090`), `-static-dir`/`CHARMEGO_WEBUI_STATIC` (`web-ui/dist`; empty disables), `-session-key`/`CHARMEGO_WEBUI_SESSION_KEY` (32 bytes base64; missing → random key + warning), `-tls-cert`, `-tls-key` (optional), `-secure-cookie` (default on when TLS is set).
+- Location (user's choice): Go code lives in `web-ui/backend/`, inside the root Go module (`github.com/fredcamps/charmego`), so it can import `internal/...` and use `vendor/`. `web-ui/backend/main.go` is `package main`; the library is `web-ui/backend/webui/` (`package webui`). Run with `go run ./web-ui/backend`.
+
+- Flags and environment fallbacks exactly: `-listen`/`CHARMEGO_WEBUI_LISTEN` (`127.0.0.1:8080`), `-charmego`/`CHARMEGO_WEBUI_UPSTREAM` (`127.0.0.1:9090`), `-static-dir`/`CHARMEGO_WEBUI_STATIC` (`web-ui/frontend/dist`; empty disables), `-session-key`/`CHARMEGO_WEBUI_SESSION_KEY` (32 bytes base64; missing → random key + warning), `-tls-cert`, `-tls-key` (optional), `-secure-cookie` (default on when TLS is set).
 - Cookie `charmego_session`: AES-256-GCM over JSON `{token, username, superuser, expiresAt}`, base64url; HttpOnly, `SameSite=Strict`, `Path=/`, Secure when configured, expires with the token.
 - Every `/api/*` request except `GET /api/v1/events` requires header `X-CharmeGo-UI: 1` (else 403 `{code:"PERMISSION_DENIED", message:"missing X-CharmeGo-UI header"}`). No CORS headers are ever sent.
 - RPC allowlist: every unary method of `DefinitionService`, `DataService`, `QueryService`, `ControlService`, plus `MonitorService.Health` and `MonitorService.Stats`. `AuthService/*` and `MonitorService/Watch` → 404.
@@ -36,14 +38,14 @@
 
 ## File Structure
 
-- `internal/webui/options.go` — `Options`, flag/env parsing.
-- `internal/webui/session.go` — cookie codec, session middleware, login/logout/session handlers.
-- `internal/webui/rpc.go` — generic RPC endpoint, status mapping, JSON errors.
-- `internal/webui/hub.go` — upstream sharing (Watch, catalog feed, Stats, Health).
-- `internal/webui/events.go` — SSE endpoint.
-- `internal/webui/webui.go` — `New`, routing, CSRF, security headers, static files, logging.
-- `internal/webui/harness_test.go` — test harness with a real in-process CharmeGo over bufconn.
-- `cmd/webui/main.go`.
+- `web-ui/backend/webui/options.go` — `Options`, flag/env parsing.
+- `web-ui/backend/webui/session.go` — cookie codec, session middleware, login/logout/session handlers.
+- `web-ui/backend/webui/rpc.go` — generic RPC endpoint, status mapping, JSON errors.
+- `web-ui/backend/webui/hub.go` — upstream sharing (Watch, catalog feed, Stats, Health).
+- `web-ui/backend/webui/events.go` — SSE endpoint.
+- `web-ui/backend/webui/webui.go` — `New`, routing, CSRF, security headers, static files, logging.
+- `web-ui/backend/webui/harness_test.go` — test harness with a real in-process CharmeGo over bufconn.
+- `web-ui/backend/main.go`.
 - `docs/WEBUI.md` — the backend's HTTP API and deployment notes.
 
 ---
@@ -51,7 +53,7 @@
 ### Task 1: Options, sessions, login and CSRF
 
 **Files:**
-- Create: `internal/webui/options.go`, `internal/webui/session.go`, `internal/webui/webui.go` (skeleton routing), `internal/webui/harness_test.go`, `internal/webui/session_test.go`, `internal/webui/options_test.go`
+- Create: `web-ui/backend/webui/options.go`, `web-ui/backend/webui/session.go`, `web-ui/backend/webui/webui.go` (skeleton routing), `web-ui/backend/webui/harness_test.go`, `web-ui/backend/webui/session_test.go`, `web-ui/backend/webui/options_test.go`
 
 **Interfaces:**
 - Produces:
@@ -92,9 +94,9 @@ func TestCSRF_headerRequired(t *testing.T)               // POST /api/v1/login w
 func TestNoCORSHeaders(t *testing.T)                     // request with Origin: http://evil.test → no Access-Control-* in response
 ```
 
-- [ ] **Step 2: Run, expect FAIL** — `go test ./internal/webui -v`.
+- [ ] **Step 2: Run, expect FAIL** — `go test ./web-ui/backend/webui -v`.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run, expect PASS** — `go test -race ./internal/webui`.
+- [ ] **Step 4: Run, expect PASS** — `go test -race ./web-ui/backend/webui`.
 - [ ] **Step 5: Commit** — `feat(webui): add options, cookie sessions and login`
 
 ---
@@ -102,8 +104,8 @@ func TestNoCORSHeaders(t *testing.T)                     // request with Origin:
 ### Task 2: Generic RPC endpoint
 
 **Files:**
-- Create: `internal/webui/rpc.go`, `internal/webui/rpc_test.go`
-- Modify: `internal/webui/webui.go` (route)
+- Create: `web-ui/backend/webui/rpc.go`, `web-ui/backend/webui/rpc_test.go`
+- Modify: `web-ui/backend/webui/webui.go` (route)
 
 **Interfaces:**
 - Consumes: session middleware (Task 1).
@@ -122,7 +124,7 @@ func TestRPC_upstreamUnauthenticated(t *testing.T) // revoke token upstream (Log
 func TestRPC_upstreamDown(t *testing.T)        // stop CharmeGo → 503 UNAVAILABLE
 ```
 
-- [ ] **Step 2: Run, expect FAIL.** **Step 3: Implement.** **Step 4: Run** `go test -race ./internal/webui` → PASS.
+- [ ] **Step 2: Run, expect FAIL.** **Step 3: Implement.** **Step 4: Run** `go test -race ./web-ui/backend/webui` → PASS.
 - [ ] **Step 5: Commit** — `feat(webui): add generic JSON RPC endpoint`
 
 ---
@@ -130,7 +132,7 @@ func TestRPC_upstreamDown(t *testing.T)        // stop CharmeGo → 503 UNAVAILA
 ### Task 3: Hub and SSE events
 
 **Files:**
-- Create: `internal/webui/hub.go`, `internal/webui/events.go`, `internal/webui/hub_test.go`, `internal/webui/events_test.go`
+- Create: `web-ui/backend/webui/hub.go`, `web-ui/backend/webui/events.go`, `web-ui/backend/webui/hub_test.go`, `web-ui/backend/webui/events_test.go`
 
 **Interfaces:**
 - Consumes: generated `MonitorServiceClient`, `WatchEvent`, `StatsResponse`, `HealthResponse` (part 1).
@@ -171,7 +173,7 @@ func TestEvents_charmegoRestart(t *testing.T)        // stop CharmeGo server →
 func TestEvents_databaseDropped(t *testing.T)        // reset {reason:"database dropped"}
 ```
 
-- [ ] **Step 2: Run, expect FAIL.** **Step 3: Implement.** **Step 4: Run** `go test -race ./internal/webui` → PASS.
+- [ ] **Step 2: Run, expect FAIL.** **Step 3: Implement.** **Step 4: Run** `go test -race ./web-ui/backend/webui` → PASS.
 - [ ] **Step 5: Commit** — `feat(webui): stream live events over SSE with shared upstreams`
 
 ---
@@ -179,12 +181,12 @@ func TestEvents_databaseDropped(t *testing.T)        // reset {reason:"database 
 ### Task 4: Static files, security headers, binary and docs
 
 **Files:**
-- Modify: `internal/webui/webui.go`; Create: `internal/webui/webui_test.go`, `cmd/webui/main.go`, `docs/WEBUI.md`
+- Modify: `web-ui/backend/webui/webui.go`; Create: `web-ui/backend/webui/webui_test.go`, `web-ui/backend/main.go`, `docs/WEBUI.md`
 - Modify: `INTERNAL_PACKAGES.md` (new `webui` section, dependency table), `README.md` (how to run both programs), `TODO_LIST.md` (tick the backend item)
 
 **Interfaces:**
 - Consumes: everything above.
-- Produces: `cmd/webui` binary.
+- Produces: `web-ui/backend` binary.
 
   Static: when `StaticDir` is set, serve files from it; a `GET` for a path outside `/api/` with no file extension and no matching file returns `index.html` (client routes). Missing `StaticDir` directory at start → error. Headers on every response: `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'`. Request logging middleware per Global Constraints.
 
@@ -200,6 +202,6 @@ func TestClose_endsSSE(t *testing.T)        // open stream, Close() → stream e
 ```
 
 - [ ] **Step 2: Run, expect FAIL.** **Step 3: Implement.** **Step 4: Run** `go test -race ./...` → PASS.
-- [ ] **Step 5: Manual check** — `CHARMEGO_ADMIN_PASSWORD=secret go run ./cmd/server` and `go run ./cmd/webui -static-dir ""`; `curl -c jar -H 'X-CharmeGo-UI: 1' -d '{"username":"admin","password":"secret"}' localhost:8080/api/v1/login`, then `curl -b jar -N localhost:8080/api/v1/events?database=default` shows `ready` and `health` events; Ctrl-C stops cleanly.
+- [ ] **Step 5: Manual check** — `CHARMEGO_ADMIN_PASSWORD=secret go run ./cmd/server` and `go run ./web-ui/backend -static-dir ""`; `curl -c jar -H 'X-CharmeGo-UI: 1' -d '{"username":"admin","password":"secret"}' localhost:8080/api/v1/login`, then `curl -b jar -N localhost:8080/api/v1/events?database=default` shows `ready` and `health` events; Ctrl-C stops cleanly.
 - [ ] **Step 6: Docs** — `docs/WEBUI.md`: running, flags, deployment behind a load balancer (shared session key; CharmeGo on a private network), endpoints with request/response examples, SSE events, status mapping, CSRF header, security notes (TLS to CharmeGo pending).
-- [ ] **Step 7: Commit** — `feat(webui): serve the app with security headers; add cmd/webui`
+- [ ] **Step 7: Commit** — `feat(webui): serve the app with security headers; add web-ui/backend`

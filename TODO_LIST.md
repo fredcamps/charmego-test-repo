@@ -105,7 +105,7 @@ needed before production, **P3** is an improvement.
 
 Design: [docs/superpowers/specs/2026-12-04-web-ui-design.md](docs/superpowers/specs/2026-12-04-web-ui-design.md)
 (revision 2, approved 2026-12-04): a separate Go web backend
-(`cmd/webui`) serving the React app, JSON API and SSE live events.
+(`web-ui/backend`) serving the React app, JSON API and SSE live events.
 
 - [ ] **P2** `QueryService.List`: paged, ID-ordered listing for every engine.
 - [ ] **P2** Change capture (every changed record, reported by the engines on
