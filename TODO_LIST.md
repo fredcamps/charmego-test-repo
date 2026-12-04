@@ -104,20 +104,25 @@ needed before production, **P3** is an improvement.
 ## Web admin UI (web-ui/)
 
 Design: [docs/superpowers/specs/2026-12-04-web-ui-design.md](docs/superpowers/specs/2026-12-04-web-ui-design.md)
-(approved 2026-12-04).
+(revision 2, approved 2026-12-04): a separate Go web backend
+(`cmd/webui`) serving the React app, JSON API and SSE live events.
 
-- [ ] **P2** gRPC-Web endpoint in the server (`web_port`,
-      `web_allowed_origins`), wrapping the existing `grpc.Server`.
-- [ ] **P2** `web-ui/` app (TypeScript, React, Vite): auth, databases,
-      stores and schemas, records, graph view, search, analytics, users and
-      grants.
+- [ ] **P2** `QueryService.List`: paged, ID-ordered listing for every engine.
+- [ ] **P2** Change capture (every changed record, reported by the engines on
+      commit) and `MonitorService` (`Health`, `Stats`, `Watch`, catalog feed).
+- [ ] **P2** `charmego-webui` backend: encrypted cookie sessions, CSRF
+      header, generic JSON RPC endpoint, SSE with per-session fan-out.
+- [ ] **P2** `web-ui/` app: dashboard, databases and stores, live records and
+      graph, search, analytics, users and grants.
+- [ ] **P2** TLS between the web backend and CharmeGo (see Server section);
+      required before production now that this hop crosses a network.
 - [ ] **P3** A "who am I" RPC (username, superuser flag, grants), so
       clients need not probe `ListUsers` to learn what they may do.
+- [ ] **P3** Sorted index for `List` (each page scans the store today).
+- [ ] **P3** Durable, resumable change feed (`WatchEvent.sequence`), shared
+      with replication below.
+- [ ] **P3** Route the web backend's reads to replicas once they exist.
 - [ ] **P3** Batch editor in the UI (`DataService/Batch`).
-- [ ] **P3** Serve the built UI from the Go server (today it is hosted
-      separately).
-- [ ] **P3** A paged scan RPC: `Search` with empty text stops at 10000
-      records, so the UI can only show a sample of large graph stores.
 
 ## Replication (read scaling)
 
