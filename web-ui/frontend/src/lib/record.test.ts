@@ -1,0 +1,78 @@
+import { expect, test } from "vitest";
+import { Engine } from "../gen/charmego/v1/charmego_pb";
+import { buildRecord, compareIds, type RecordDraft } from "./record";
+
+const draft = (p: Partial<RecordDraft> = {}): RecordDraft => ({
+  id: "1",
+  vector: "1, 2",
+  metadata: [],
+  directed: false,
+  edges: [],
+  ...p,
+});
+
+test("vector record", () => {
+  const r = buildRecord(draft({ metadata: [{ key: "a", value: "b" }] }), Engine.HNSW, 2);
+  expect(r.errors).toEqual([]);
+  expect(r.record).toEqual({ id: "1", vector: [1, 2], metadata: { a: "b" }, directed: false, edges: [] });
+});
+
+test("vector engines need a uint64 id and no edges", () => {
+  expect(buildRecord(draft({ id: "abc" }), Engine.DISKANN, 2).errors).toEqual(["ID must be a base-10 unsigned integer"]);
+  expect(buildRecord(draft({ id: "-1" }), Engine.HNSW, 2).errors).toHaveLength(1);
+  expect(buildRecord(draft({ id: "18446744073709551616" }), Engine.HNSW, 2).errors).toHaveLength(1);
+  expect(buildRecord(draft({ id: "18446744073709551615" }), Engine.HNSW, 2).errors).toEqual([]);
+  const e = buildRecord(draft({ edges: [{ to: "2", weight: "1" }] }), Engine.HNSW, 2);
+  expect(e.errors).toEqual(["Vector stores have no edges"]);
+  expect(e.record).toBeUndefined();
+});
+
+test("vector errors come from parseVector", () => {
+  expect(buildRecord(draft({ vector: "1" }), Engine.HNSW, 2).errors).toEqual(["expected 2 values, got 1"]);
+});
+
+test("graph record has no vector and parses edges", () => {
+  const ok = buildRecord(
+    draft({ id: "a", vector: "", directed: true, edges: [{ to: "b", weight: "2.5" }] }),
+    Engine.GRAPH,
+    0,
+  );
+  expect(ok.errors).toEqual([]);
+  expect(ok.record).toEqual({ id: "a", vector: [], metadata: {}, directed: true, edges: [{ to: "b", weight: 2.5 }] });
+  expect(buildRecord(draft({ id: "a" }), Engine.GRAPH_OLAP, 0).errors).toEqual(["Graph stores have no vector"]);
+  expect(buildRecord(draft({ id: "", vector: "" }), Engine.GRAPH, 0).errors).toEqual(["ID must not be empty"]);
+});
+
+test("metadata and weight errors", () => {
+  const r = buildRecord(
+    draft({
+      id: "a",
+      vector: "",
+      metadata: [
+        { key: "", value: "x" },
+        { key: "k", value: "1" },
+        { key: "k", value: "2" },
+      ],
+      edges: [
+        { to: "b", weight: "heavy" },
+        { to: "", weight: "1" },
+      ],
+    }),
+    Engine.GRAPH,
+    0,
+  );
+  expect(r.errors).toEqual([
+    "Metadata key must not be empty",
+    "Duplicate metadata key: k",
+    'Edge weight is not a number: "heavy"',
+    "Edge target must not be empty",
+  ]);
+});
+
+test("compareIds", () => {
+  expect(compareIds(Engine.DISKANN)("9", "10")).toBeLessThan(0);
+  expect(compareIds(Engine.HNSW)("10", "9")).toBeGreaterThan(0);
+  expect(compareIds(Engine.HNSW)("5", "5")).toBe(0);
+  expect(compareIds(Engine.GRAPH)("9", "10")).toBeGreaterThan(0);
+  expect(compareIds(Engine.GRAPH_OLAP)("a", "b")).toBeLessThan(0);
+});

@@ -1,8 +1,9 @@
 import type { ReactNode } from "react";
-import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation, useParams } from "react-router-dom";
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 import { LiveProvider } from "./live/live";
 import { Layout } from "./pages/Layout";
 import { LoginPage } from "./pages/LoginPage";
+import { StorePage } from "./stores/StorePage";
 import { SessionProvider, useSession } from "./session/session";
 
 /** Renders the child routes when logged in, else goes to /login (remembering the page). */
@@ -24,15 +25,6 @@ export function AppProviders({ children }: { children: ReactNode }) {
 // Placeholders, replaced by the dashboard, store and users pages.
 function DashboardPage() {
   return <h1>Dashboard</h1>;
-}
-function StorePage() {
-  const { database, store, tab } = useParams();
-  return (
-    <h1>
-      {database} / {store}
-      {tab ? ` / ${tab}` : ""}
-    </h1>
-  );
 }
 function UsersPage() {
   return <h1>Users</h1>;

@@ -1,0 +1,82 @@
+import { useCallback, useEffect, useState } from "react";
+import { NavLink, useParams } from "react-router-dom";
+import { errorText, rpc } from "../api/rpc";
+import { DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
+import { useLiveEvents, useLiveScope } from "../live/live";
+import { DetailsTab } from "./DetailsTab";
+import { RecordsTab } from "./RecordsTab";
+
+type Tab = { path: string; label: string };
+
+function tabsFor(engine: Engine): Tab[] {
+  const tabs: Tab[] = [
+    { path: "details", label: "Details" },
+    { path: "records", label: "Records" },
+    { path: "search", label: "Search" },
+  ];
+  if (engine === Engine.GRAPH || engine === Engine.GRAPH_OLAP) tabs.push({ path: "graph", label: "Graph" });
+  if (engine === Engine.GRAPH_OLAP) tabs.push({ path: "analytics", label: "Analytics" });
+  return tabs;
+}
+
+export function StorePage() {
+  const { database = "", store = "", tab = "details" } = useParams();
+  useLiveScope({ database, stores: [store] });
+  const [desc, setDesc] = useState<DescribeStoreResponse | null>(null);
+  const [version, setVersion] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const d = await rpc(DefinitionService.method.describeStore, { store: { database, store } }, { signal });
+        setDesc(d);
+        setVersion((v) => v + 1);
+        setError(null);
+      } catch (err) {
+        if (!signal?.aborted) setError(errorText(err));
+      }
+    },
+    [database, store],
+  );
+
+  useEffect(() => {
+    setDesc(null);
+    const ctl = new AbortController();
+    void load(ctl.signal);
+    return () => ctl.abort();
+  }, [load]);
+
+  useLiveEvents((batch) => {
+    if (batch.some((ev) => ev.type === "ready")) void load();
+  });
+
+  const info = desc?.store;
+  const base = `/db/${encodeURIComponent(database)}/${encodeURIComponent(store)}`;
+  return (
+    <section>
+      <h1>
+        {database} / {store}
+      </h1>
+      {error && (
+        <p className="error" role="alert">
+          {error}
+        </p>
+      )}
+      {info && desc && (
+        <>
+          <nav className="tabs" aria-label="Store tabs">
+            {tabsFor(info.engine).map((t) => (
+              <NavLink key={t.path} to={`${base}/${t.path}`}>
+                {t.label}
+              </NavLink>
+            ))}
+          </nav>
+          {tab === "details" && <DetailsTab key={version} database={database} store={store} desc={desc} />}
+          {tab === "records" && <RecordsTab database={database} store={store} info={info} />}
+          {tab !== "details" && tab !== "records" && <p className="muted">The {tab} view is not available yet.</p>}
+        </>
+      )}
+    </section>
+  );
+}
