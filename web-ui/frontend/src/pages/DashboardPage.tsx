@@ -152,8 +152,9 @@ export function DashboardPage() {
     const rows: FeedRow[] = [];
     for (const ev of batch) {
       if (ev.type === "stats" && superuser) {
-        setSeries((s) => pushSample(s, sampleFromStats(ev.stats, prev.current, Date.now())));
+        const sample = sampleFromStats(ev.stats, prev.current, Date.now());
         prev.current = ev.stats;
+        setSeries((s) => pushSample(s, sample));
         newest = ev.stats;
       } else if (ev.type === "change") {
         rows.push({ key: seq.current++, time: Number(ev.change.timeUnixMs), store: ev.change.store, kind: ChangeKind[ev.change.kind] ?? "?", id: ev.change.id || ev.change.record?.id || "" });

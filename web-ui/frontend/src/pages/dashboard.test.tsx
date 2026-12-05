@@ -1,6 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, expect, test } from "vitest";
 import { LiveProvider } from "../live/live";
 import { SessionProvider } from "../session/session";
@@ -37,20 +38,21 @@ const statsEvent = (calls: number, extra: Record<string, unknown> = {}) => ({
 });
 const change = (i: number) => ({ store: "s", kind: "CHANGE_KIND_INSERT", record: { id: `r${i}`, vector: [], metadata: {}, directed: false, edges: [] }, id: `r${i}`, batchId: "0", timeUnixMs: "0" });
 
-async function renderDashboard(session = admin) {
+async function renderDashboard(session = admin, strict = false) {
   fake = installFakeBackend({
     session: () => session,
     "DefinitionService/ListDatabases": () => ({ names: ["shop", "blog"] }),
   });
-  render(
+  const app = (
     <MemoryRouter initialEntries={["/"]}>
       <SessionProvider>
         <LiveProvider>
           <DashboardPage />
         </LiveProvider>
       </SessionProvider>
-    </MemoryRouter>,
+    </MemoryRouter>
   );
+  render(strict ? <StrictMode>{app}</StrictMode> : app);
   await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
   return userEvent.setup();
 }
@@ -130,4 +132,14 @@ test("after a stream error there is no reconnect with stats=1", async () => {
   await new Promise((r) => setTimeout(r, 50));
   expect(FakeEventSource.instances).toHaveLength(before);
   expect(await screen.findByText("PERMISSION_DENIED: nope")).toBeInTheDocument();
+});
+
+test("the error rate uses the previous stats event even under StrictMode", async () => {
+  await renderDashboard(admin, true);
+  const withErrors = (calls: number, errors: number) =>
+    statsEvent(calls, { methods: [{ ...method("/charmego.v1.S/M", calls, 5), errors: String(errors) }] });
+  act(() => es().emit("stats", withErrors(100, 10)));
+  await screen.findByText("1234");
+  act(() => es().emit("stats", withErrors(140, 20)));
+  await waitFor(() => expect(screen.getByRole("img", { name: "Error rate" }).parentElement!.textContent).toContain("25.0%"));
 });
