@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { DefinitionService } from "../gen/charmego/v1/charmego_pb";
 import { apiError, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
-import { errorText, onUnauthorized, rpc } from "./rpc";
+import { currentSession, errorText, onUnauthorized, rpc } from "./rpc";
 
 let fake: FakeBackend;
 afterEach(() => fake?.restore());
@@ -54,4 +54,47 @@ test("network failure text", async () => {
   });
   const err = await rpc(DefinitionService.method.listDatabases, {}).catch((e) => e);
   expect(errorText(err)).toBe("Cannot reach the web backend");
+});
+
+test("unknown response fields are ignored", async () => {
+  fake = installFakeBackend({
+    "DefinitionService/ListDatabases": () => ({ names: ["a"], addedInANewerBackend: 1 }),
+  });
+  const res = await rpc(DefinitionService.method.listDatabases, {});
+  expect(res.names).toEqual(["a"]);
+});
+
+test("only a failed fetch is a network failure", async () => {
+  expect(errorText(new TypeError("x is not a function"))).toBe("x is not a function");
+  fake = installFakeBackend({});
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw new DOMException("The operation was aborted.", "AbortError");
+    }),
+  );
+  const err = await rpc(DefinitionService.method.listDatabases, {}).catch((e) => e);
+  expect(err.name).toBe("AbortError");
+  expect(errorText(err)).not.toBe("Cannot reach the web backend");
+});
+
+test("network failure of the session call", async () => {
+  fake = installFakeBackend({
+    session: () => {
+      throw new TypeError("Failed to fetch");
+    },
+  });
+  const err = await currentSession().catch((e) => e);
+  expect(errorText(err)).toBe("Cannot reach the web backend");
+});
+
+test("an empty response parses as an empty message", async () => {
+  fake = installFakeBackend({ "DefinitionService/CreateDatabase": () => undefined });
+  await expect(rpc(DefinitionService.method.createDatabase, { name: "a" })).resolves.toBeDefined();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response("", { status: 200 })),
+  );
+  const res = await rpc(DefinitionService.method.listDatabases, {});
+  expect(res.names).toEqual([]);
 });

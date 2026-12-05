@@ -14,6 +14,14 @@ export class ApiError extends Error {
   }
 }
 
+/** The fetch call itself failed: the web backend could not be reached. */
+export class NetworkError extends Error {
+  constructor(cause: unknown) {
+    super("Cannot reach the web backend", { cause });
+    this.name = "NetworkError";
+  }
+}
+
 const handlers = new Set<() => void>();
 
 /** Registers the handler called on any HTTP 401. Returns a function that unregisters it. */
@@ -24,16 +32,30 @@ export function onUnauthorized(fn: () => void): () => void {
   };
 }
 
-/** "CODE: message" for an ApiError, a fixed text for a network failure, else the error's message. */
+/** Runs the unauthorized handlers, as a 401 does. For session ends seen outside fetch (an SSE error). */
+export function notifyUnauthorized(): void {
+  handlers.forEach((fn) => fn());
+}
+
+/** fetch, with a failure of the call itself (not an abort) turned into a NetworkError. */
+async function send(path: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(path, init);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") throw err;
+    throw new NetworkError(err);
+  }
+}
+
+/** "CODE: message" for an ApiError, "Cannot reach the web backend" for a NetworkError, else the error's message. */
 export function errorText(err: unknown): string {
   if (err instanceof ApiError) return `${err.code}: ${err.message}`;
-  if (err instanceof TypeError) return "Cannot reach the web backend";
   if (err instanceof Error) return err.message;
   return String(err);
 }
 
 async function call(path: string, body: unknown, signal?: AbortSignal, notify = true): Promise<unknown> {
-  const res = await fetch(path, {
+  const res = await send(path, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json", "X-CharmeGo-UI": "1" },
@@ -45,7 +67,9 @@ async function call(path: string, body: unknown, signal?: AbortSignal, notify = 
 
 async function handle(res: Response, notify: boolean): Promise<unknown> {
   if (res.ok) {
-    return res.status === 204 ? undefined : await res.json();
+    // An empty body (204, or 200 with nothing) is an empty message.
+    const text = await res.text();
+    return text === "" ? {} : JSON.parse(text);
   }
   let code = "UNKNOWN";
   let message = res.statusText || `HTTP ${res.status}`;
@@ -56,7 +80,7 @@ async function handle(res: Response, notify: boolean): Promise<unknown> {
   } catch {
     // not JSON: keep the defaults
   }
-  if (res.status === 401 && notify) handlers.forEach((fn) => fn());
+  if (res.status === 401 && notify) notifyUnauthorized();
   throw new ApiError(res.status, code, message);
 }
 
@@ -68,7 +92,8 @@ export async function rpc<M extends DescMethodUnary>(
 ): Promise<MessageShape<M["output"]>> {
   const body = toJson(method.input, create(method.input, request));
   const json = await call(`/api/v1/rpc/${method.parent.name}/${method.name}`, body, opts?.signal);
-  return fromJson(method.output, json as never) as MessageShape<M["output"]>;
+  // A newer backend may send fields this build does not know.
+  return fromJson(method.output, json as never, { ignoreUnknownFields: true }) as MessageShape<M["output"]>;
 }
 
 export async function login(username: string, password: string): Promise<SessionInfo> {
@@ -82,7 +107,7 @@ export async function logout(): Promise<void> {
 
 /** The current session, or null when there is none (401). */
 export async function currentSession(): Promise<SessionInfo | null> {
-  const res = await fetch("/api/v1/session", {
+  const res = await send("/api/v1/session", {
     credentials: "same-origin",
     headers: { "X-CharmeGo-UI": "1" },
   });
