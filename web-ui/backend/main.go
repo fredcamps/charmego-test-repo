@@ -28,7 +28,7 @@ func main() {
 }
 
 func run(log *slog.Logger) error {
-	opts, warnings, err := webui.ParseOptions(os.Args[1:], os.Getenv)
+	opts, warnings, err := webui.ParseOptions(os.Args[1:], os.LookupEnv)
 	if err != nil {
 		return err
 	}
@@ -38,7 +38,9 @@ func run(log *slog.Logger) error {
 	opts.Log = log
 
 	// TODO: TLS to CharmeGo (see TODO_LIST.md).
-	conn, err := grpc.NewClient(opts.Upstream, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(opts.Upstream,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64<<20)))
 	if err != nil {
 		return err
 	}

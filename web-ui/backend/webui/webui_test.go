@@ -156,6 +156,15 @@ func TestRequestLog_noSecrets(t *testing.T) {
 	h.http = srv
 
 	c := h.login("admin", adminPassword)
+	loginLine := ""
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "/api/v1/login") {
+			loginLine = l
+		}
+	}
+	if !strings.Contains(loginLine, "user=admin") {
+		t.Errorf("login request logged without its user: %q", loginLine)
+	}
 	ck := h.cookie(c)
 	if ck == nil {
 		t.Fatal("no cookie")

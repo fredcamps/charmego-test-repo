@@ -32,7 +32,7 @@ Each flag falls back to an environment variable, then to the default.
 |---|---|---|
 | `-listen` | `CHARMEGO_WEBUI_LISTEN` | `127.0.0.1:8080` |
 | `-charmego` | `CHARMEGO_WEBUI_UPSTREAM` | `127.0.0.1:9090` |
-| `-static-dir` | `CHARMEGO_WEBUI_STATIC` | `web-ui/frontend/dist` (empty disables static files) |
+| `-static-dir` | `CHARMEGO_WEBUI_STATIC` | `web-ui/frontend/dist` (set but empty disables static files) |
 | `-session-key` | `CHARMEGO_WEBUI_SESSION_KEY` | none: a random key and a warning |
 | `-tls-cert`, `-tls-key` | none | off; set both or neither |
 | `-secure-cookie` | none | on when TLS is set |
@@ -84,22 +84,31 @@ POST /api/v1/logout   -> 204, cookie cleared, token revoked in CharmeGo
 GET  /api/v1/session  -> 200 same body as login, or 401 UNAUTHENTICATED
 ```
 
+`/session` confirms the token with CharmeGo (one `DefinitionService/ListDatabases`
+call), so a session that died upstream (CharmeGo restarted, token revoked,
+user dropped) answers 401 and the cookie is cleared. If CharmeGo is
+unreachable it answers 503 and keeps the cookie. On any 401, or an SSE
+`error` event with `UNAUTHENTICATED`, a client goes to the login screen;
+`POST /api/v1/logout` is safe to call with a dead token. Every `/api/`
+response carries `Cache-Control: no-store`.
+
 ### Generic RPC
 
 ```
 POST /api/v1/rpc/{Service}/{Method}
 ```
 
-The body is the protobuf request as JSON (field names as in the proto, unknown
-fields rejected, at most 8 MiB); the answer is the response as JSON with
-default values included. Allowed: every unary method of `DefinitionService`,
+The body is the protobuf request as JSON (field names as in the proto, either
+the proto name or lowerCamel; unknown fields rejected, at most 8 MiB); the
+answer is the response as JSON with lowerCamelCase names (for example
+`expiresAt`, `batchId`, `timeUnixMs`) and default values included. Allowed: every unary method of `DefinitionService`,
 `DataService`, `QueryService` and `ControlService`, plus
 `MonitorService/Health` and `MonitorService/Stats`. `AuthService/*` and
 `MonitorService/Watch` return 404. Only `Health` works without a session.
 
 ```
 POST /api/v1/rpc/QueryService/Get
-{"database":"shop","store":"products","id":"p1"}
+{"store":{"database":"shop","store":"products"},"id":"p1"}
 -> 200 {"record": {...}}
 ```
 
@@ -131,7 +140,7 @@ carries the catalog feed and health. Events:
 
 | Event | Payload | When |
 |---|---|---|
-| `ready` | `{}` | each requested feed is open |
+| `ready` | `{}` | sent once, when every requested feed is open |
 | `change` | `Change` (protojson) | a record changed |
 | `catalog` | `CatalogChange` | a database, store or grant changed |
 | `stats` | `StatsResponse` | every 2 s, superusers with `stats=1` |
@@ -147,8 +156,8 @@ reloads does not reopen it.
 - **Health:** when CharmeGo is unreachable, `health` reports `NOT_SERVING`.
 - **`reset`** ends the stream; reconnect (the browser does this on its own).
   Reasons: `"lagged"` (the client read too slowly), `"database dropped"`, and
-  `"upstream unavailable"` (CharmeGo went away; sent with `retry: 5000`, so
-  the browser waits 5 s).
+  `"upstream unavailable"` (CharmeGo went away, or the backend is shutting
+  down; sent with `retry: 5000`, so the browser waits 5 s).
 - **`error`** ends the stream for `UNAUTHENTICATED` (the session ended, for
   example after a CharmeGo restart), `PERMISSION_DENIED`, `INVALID_ARGUMENT`,
   or a missing database. **Clients must not reconnect automatically after `error`**:

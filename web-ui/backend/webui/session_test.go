@@ -207,3 +207,51 @@ func TestNoCORSHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestSession_deadTokenIsUnauthenticated(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	if resp, body := h.do(c, "GET", "/api/v1/session", nil); resp.StatusCode != 200 || body["username"] != "admin" {
+		t.Fatalf("session = %d %v", resp.StatusCode, body)
+	}
+	h.restartCharmeGo() // tokens do not survive
+	resp, body := h.do(c, "GET", "/api/v1/session", nil)
+	if resp.StatusCode != 401 || body["code"] != "UNAUTHENTICATED" {
+		t.Fatalf("session after restart = %d %v", resp.StatusCode, body)
+	}
+	if h.cookie(c) != nil {
+		t.Fatal("cookie not cleared")
+	}
+}
+
+func TestSession_upstreamDownIs503(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	h.stopCharmeGo()
+	resp, body := h.do(c, "GET", "/api/v1/session", nil)
+	if resp.StatusCode != 503 || body["code"] != "UNAVAILABLE" {
+		t.Fatalf("session = %d %v", resp.StatusCode, body)
+	}
+	if h.cookie(c) == nil {
+		t.Fatal("cookie must survive an outage")
+	}
+}
+
+func TestAPI_noStore(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	for _, p := range []string{"/api/v1/session", "/api/v1/nope"} {
+		resp, _ := h.do(c, "GET", p, nil)
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q", p, got)
+		}
+	}
+	resp, err := http.Get(h.http.URL + "/api/v1/session") // no CSRF header: 403
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("no csrf Cache-Control = %q", got)
+	}
+}

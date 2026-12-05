@@ -392,3 +392,14 @@ func TestEvents_unavailableResetSetsRetry(t *testing.T) {
 		t.Fatalf("reset = %v retry %q", ev.data, ev.retry)
 	}
 }
+
+func TestEvents_openedAfterCloseGetsUnavailableReset(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	h.web.Close() // between Close and server Shutdown
+	s := h.events(c, "database=default")
+	ev := s.waitFor(t, "reset", 3*time.Second)
+	if ev.data["reason"] != "upstream unavailable" || ev.retry != "5000" {
+		t.Fatalf("reset = %v retry %q", ev.data, ev.retry)
+	}
+}

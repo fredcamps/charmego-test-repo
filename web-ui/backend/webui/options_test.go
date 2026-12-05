@@ -6,7 +6,9 @@ import (
 	"testing"
 )
 
-func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+func envOf(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) { v, ok := m[k]; return v, ok }
+}
 
 func TestParseOptions_defaultsEnvAndFlags(t *testing.T) {
 	key := bytes.Repeat([]byte{1}, 32)
@@ -40,6 +42,9 @@ func TestParseOptions_defaultsEnvAndFlags(t *testing.T) {
 	}
 	if o.Listen != ":1" || o.Upstream != "u:2" || !bytes.Equal(o.SessionKey, key) {
 		t.Fatalf("env = %+v", o)
+	}
+	if o.StaticDir != "" {
+		t.Fatalf("set-but-empty CHARMEGO_WEBUI_STATIC must disable static serving, got %q", o.StaticDir)
 	}
 
 	// Empty static from env disables, flag beats env.

@@ -32,14 +32,15 @@ const (
 
 // Handler is the web backend; it implements [http.Handler].
 type Handler struct {
-	opts    Options
-	conn    *grpc.ClientConn
-	aead    cipher.AEAD
-	auth    pb.AuthServiceClient
-	control pb.ControlServiceClient
-	log     *slog.Logger
-	mux     *http.ServeMux
-	hub     *hub
+	opts       Options
+	conn       *grpc.ClientConn
+	aead       cipher.AEAD
+	auth       pb.AuthServiceClient
+	control    pb.ControlServiceClient
+	definition pb.DefinitionServiceClient
+	log        *slog.Logger
+	mux        *http.ServeMux
+	hub        *hub
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -72,7 +73,8 @@ func New(opts Options, conn *grpc.ClientConn) (*Handler, error) {
 	h := &Handler{
 		opts: opts, conn: conn, aead: aead, log: opts.Log,
 		auth: pb.NewAuthServiceClient(conn), control: pb.NewControlServiceClient(conn),
-		mux: http.NewServeMux(), done: make(chan struct{}),
+		definition: pb.NewDefinitionServiceClient(conn),
+		mux:        http.NewServeMux(), done: make(chan struct{}),
 		hub: newHub(conn, idleLinger, opts.Log),
 	}
 	h.mux.HandleFunc("POST /api/v1/login", h.handleLogin)
@@ -138,6 +140,14 @@ func (h *Handler) now() time.Time { return h.opts.Now() }
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	user   string // set by handlers that learn the user (login)
+}
+
+// logUser records the username for the request log line.
+func logUser(w http.ResponseWriter, user string) {
+	if sw, ok := w.(*statusWriter); ok {
+		sw.user = user
+	}
 }
 
 func (w *statusWriter) WriteHeader(c int) {
@@ -164,13 +174,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hd.Set("Referrer-Policy", "same-origin")
 	hd.Set("X-Frame-Options", "DENY")
 	hd.Set("Content-Security-Policy", contentSecurityPolicy)
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		hd.Set("Cache-Control", "no-store")
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/") && !(r.Method == http.MethodGet && r.URL.Path == "/api/v1/events") &&
 		r.Header.Get(csrfHeader) != "1" {
 		writeJSON(sw, http.StatusForbidden, apiError{Code: "PERMISSION_DENIED", Message: "missing X-CharmeGo-UI header"})
 	} else {
 		h.mux.ServeHTTP(sw, r)
 	}
-	user := ""
+	user := sw.user
 	if s, ok := h.sessionFrom(r); ok {
 		user = s.Username
 	}
@@ -278,6 +291,7 @@ func (h *Handler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, apiError{Code: "INTERNAL", Message: "cannot create session"})
 		return
 	}
+	logUser(w, s.Username)
 	writeJSON(w, http.StatusOK, sessionBody{s.Username, s.Superuser, resp.GetExpiresAt()})
 }
 
@@ -294,6 +308,13 @@ func (h *Handler) handleSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		h.clearCookie(w)
 		writeJSON(w, http.StatusUnauthorized, apiError{Code: "UNAUTHENTICATED", Message: "no valid session"})
+		return
+	}
+	// Confirm the token upstream: it dies with a CharmeGo restart, a logout
+	// elsewhere or a deleted user, none of which the cookie knows about.
+	// ListDatabases needs only a valid session (it filters by grants).
+	if _, err := h.definition.ListDatabases(bearer(r.Context(), s.Token), &pb.ListDatabasesRequest{}); err != nil {
+		h.writeError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sessionBody{s.Username, s.Superuser, s.ExpiresAt.Unix()})

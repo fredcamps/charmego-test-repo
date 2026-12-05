@@ -77,6 +77,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-h.done:
+			// Closed: whichever of done and the closed sinks fires first,
+			// the client gets the same slow-retry reset.
+			write(unavailableReset()...)
 			return
 		case <-ping.C:
 			if !write([]byte(": ping\n\n")) {
@@ -91,8 +94,15 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		}
 		if !ok {
 			// The hub dropped this stream (too slow, or shutting down) without
-			// a terminal event: tell the client it missed events.
-			write([]byte("event: reset\ndata: {\"reason\":\"" + resetLagged + "\"}\n\n"))
+			// a terminal event: tell the client it missed events. When the
+			// handler is closed (a stream opened after Close, before Shutdown),
+			// say the upstream is unavailable and slow the retry instead.
+			select {
+			case <-h.done:
+				write(unavailableReset()...)
+			default:
+				write([]byte("event: reset\ndata: {\"reason\":\"" + resetLagged + "\"}\n\n"))
+			}
 			return
 		}
 		switch {
@@ -116,5 +126,13 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		if ev.Name == "reset" || ev.Name == "error" {
 			return
 		}
+	}
+}
+
+// unavailableReset is the reset sent to streams ended by Handler.Close.
+func unavailableReset() [][]byte {
+	return [][]byte{
+		[]byte("retry: " + strconv.Itoa(int(retryAfterUnavailable/time.Millisecond)) + "\n"),
+		[]byte("event: reset\ndata: {\"reason\":\"" + resetUnavailable + "\"}\n\n"),
 	}
 }

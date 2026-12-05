@@ -27,12 +27,14 @@ type Options struct {
 const sessionKeyLen = 32
 
 // ParseOptions reads flags from args, falling back to environment variables
-// (through getenv) and then to defaults. The returned warnings are meant to be
-// logged by the caller.
-func ParseOptions(args []string, getenv func(string) string) (Options, []string, error) {
+// (through lookupEnv, which has [os.LookupEnv] semantics) and then to
+// defaults. A variable that is set but empty counts as set, so
+// CHARMEGO_WEBUI_STATIC="" disables static serving. The returned warnings are
+// meant to be logged by the caller.
+func ParseOptions(args []string, lookupEnv func(string) (string, bool)) (Options, []string, error) {
 	env := func(name, def string) string {
-		if getenv != nil {
-			if v, ok := lookup(getenv, name); ok {
+		if lookupEnv != nil {
+			if v, ok := lookupEnv(name); ok {
 				return v
 			}
 		}
@@ -91,16 +93,6 @@ func ParseOptions(args []string, getenv func(string) string) (Options, []string,
 		o.SessionKey = key
 	}
 	return o, warnings, nil
-}
-
-// lookup treats an unset and an empty variable alike except that it reports
-// set-but-empty, so CHARMEGO_WEBUI_STATIC="" can disable static serving.
-func lookup(getenv func(string) string, name string) (string, bool) {
-	v := getenv(name)
-	if v == "" {
-		return "", false
-	}
-	return v, true
 }
 
 func decodeKey(s string) ([]byte, error) {
