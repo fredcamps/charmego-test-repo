@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { NavLink, useParams } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
 import { DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
 import { useLiveEvents, useLiveScope } from "../live/live";
 import { DetailsTab } from "./DetailsTab";
 import { RecordsTab } from "./RecordsTab";
+
+// Cytoscape is large: load it only when a graph tab opens.
+const GraphTab = lazy(() => import("./GraphTab").then((m) => ({ default: m.GraphTab })));
 
 type Tab = { path: string; label: string };
 
@@ -74,7 +77,12 @@ export function StorePage() {
           </nav>
           {tab === "details" && <DetailsTab key={version} database={database} store={store} desc={desc} />}
           {tab === "records" && <RecordsTab database={database} store={store} info={info} />}
-          {tab !== "details" && tab !== "records" && <p className="muted">The {tab} view is not available yet.</p>}
+          {tab === "graph" && (
+            <Suspense fallback={<p className="muted">Loading graph</p>}>
+              <GraphTab database={database} store={store} />
+            </Suspense>
+          )}
+          {tab !== "details" && tab !== "records" && tab !== "graph" && <p className="muted">The {tab} view is not available yet.</p>}
         </>
       )}
     </section>

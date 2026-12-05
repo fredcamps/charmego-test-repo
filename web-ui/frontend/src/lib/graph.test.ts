@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { expect, test } from "vitest";
-import { RecordSchema, type Record as Rec } from "../gen/charmego/v1/charmego_pb";
-import { edgesOf, graphTraits } from "./graph";
+import { ChangeKind, ChangeSchema, RecordSchema, type Record as Rec } from "../gen/charmego/v1/charmego_pb";
+import { applyChanges, buildGraph, edgesOf, graphTraits } from "./graph";
 
 const node = (id: string, directed: boolean, edges: [string, number][] = []): Rec =>
   create(RecordSchema, { id, directed, edges: edges.map(([to, weight]) => ({ to, weight })) });
@@ -57,4 +57,65 @@ test("graphTraits counts and weights", () => {
 test("graphTraits sampled flag and null weights", () => {
   const t = graphTraits([node("a", false)], 25);
   expect(t).toMatchObject({ sampled: true, total: 25, minWeight: null, maxWeight: null, meanWeight: null });
+});
+
+const change = (kind: ChangeKind, rec: Rec | undefined, id = rec?.id ?? "") =>
+  create(ChangeSchema, { store: "s", kind, record: rec, id });
+const mapOf = (...rs: Rec[]) => new Map(rs.map((r) => [r.id, r]));
+
+test("buildGraph labels from name, label or id, and adds placeholders for missing targets", () => {
+  const a = create(RecordSchema, { id: "a", metadata: { name: "Alice", label: "x" }, edges: [{ to: "z", weight: 1 }] });
+  const b = create(RecordSchema, { id: "b", metadata: { label: "Bee" }, directed: true });
+  const c = node("c", false);
+  const g = buildGraph([a, b, c]);
+  expect(g.nodes).toEqual([
+    { id: "a", label: "Alice", directed: false, loaded: true },
+    { id: "b", label: "Bee", directed: true, loaded: true },
+    { id: "c", label: "c", directed: false, loaded: true },
+    { id: "z", label: "z", directed: null, loaded: false },
+  ]);
+  expect(g.edges).toHaveLength(1);
+});
+
+test("applyChanges replaces a loaded node and flashes it", () => {
+  const before = mapOf(node("a", false), node("b", false));
+  const upd = create(RecordSchema, { id: "a", metadata: { name: "New" } });
+  const r = applyChanges(before, [change(ChangeKind.UPDATE, upd)]);
+  expect(r.records.get("a")).toBe(upd);
+  expect(r.touched).toEqual(["a"]);
+  expect(before.get("a")).not.toBe(upd);
+});
+
+test("applyChanges adds an insert linked to a loaded node, in either direction", () => {
+  const out = applyChanges(mapOf(node("a", false)), [change(ChangeKind.INSERT, node("n", false, [["a", 1]]))]);
+  expect([...out.records.keys()]).toEqual(["a", "n"]);
+  expect(out.touched).toEqual(["n"]);
+  const inc = applyChanges(mapOf(node("a", false, [["n", 1]])), [change(ChangeKind.UPSERT, node("n", false))]);
+  expect(inc.records.has("n")).toBe(true);
+});
+
+test("applyChanges ignores an insert unrelated to the view and an update of an unloaded node", () => {
+  const before = mapOf(node("a", false));
+  const r = applyChanges(before, [
+    change(ChangeKind.INSERT, node("x", false, [["y", 1]])),
+    change(ChangeKind.UPDATE, node("q", false, [["a", 1]])),
+  ]);
+  expect([...r.records.keys()]).toEqual(["a"]);
+  expect(r.touched).toEqual([]);
+});
+
+test("applyChanges delete removes the node and edges pointing at it", () => {
+  const before = mapOf(node("a", false, [["b", 1]]), node("b", false));
+  const r = applyChanges(before, [change(ChangeKind.DELETE, undefined, "b")]);
+  expect([...r.records.keys()]).toEqual(["a"]);
+  // the edge to b is now an edge to an unloaded target
+  expect(edgesOf([...r.records.values()]).map((e) => e.target)).toEqual(["b"]);
+  expect(buildGraph([...r.records.values()]).nodes.find((n) => n.id === "b")?.loaded).toBe(false);
+});
+
+test("applyChanges unknown delete is a no-op", () => {
+  const before = mapOf(node("a", false));
+  const r = applyChanges(before, [change(ChangeKind.DELETE, undefined, "nope")]);
+  expect(r.records).toEqual(before);
+  expect(r.touched).toEqual([]);
 });

@@ -1,4 +1,4 @@
-import type { Record as Rec } from "../gen/charmego/v1/charmego_pb";
+import { ChangeKind, type Change, type Record as Rec } from "../gen/charmego/v1/charmego_pb";
 
 export type GraphEdge = { id: string; source: string; target: string; weight: number; directed: boolean };
 
@@ -65,4 +65,62 @@ export function graphTraits(records: Rec[], total: number): GraphTraits {
     sampled: total > records.length,
     total,
   };
+}
+
+export type GraphNode = { id: string; label: string; directed: boolean | null; loaded: boolean };
+
+/** Nodes and edges of the loaded records; edge targets that are not loaded become placeholder nodes. */
+export function buildGraph(records: Rec[]): { nodes: GraphNode[]; edges: GraphEdge[] } {
+  const nodes = new Map<string, GraphNode>();
+  for (const r of records) {
+    nodes.set(r.id, {
+      id: r.id,
+      label: r.metadata["name"] || r.metadata["label"] || r.id,
+      directed: r.directed,
+      loaded: true,
+    });
+  }
+  for (const r of records) {
+    for (const e of r.edges) {
+      if (!nodes.has(e.to)) nodes.set(e.to, { id: e.to, label: e.to, directed: null, loaded: false });
+    }
+  }
+  return { nodes: [...nodes.values()], edges: edgesOf(records) };
+}
+
+/**
+ * Applies live changes to the loaded records. A written record is kept when it is already loaded
+ * or one of its edges touches a loaded node (either direction); deletes remove the record.
+ * touched lists the IDs to flash. The input map is not modified.
+ */
+export function applyChanges(
+  records: Map<string, Rec>,
+  changes: Change[],
+): { records: Map<string, Rec>; touched: string[] } {
+  const next = new Map(records);
+  const touched: string[] = [];
+  for (const c of changes) {
+    if (c.kind === ChangeKind.DELETE) {
+      next.delete(c.id);
+      continue;
+    }
+    const rec = c.record;
+    if (!rec) continue;
+    let linked = next.has(rec.id);
+    if (!linked) linked = rec.edges.some((e) => next.has(e.to));
+    if (!linked) {
+      for (const r of next.values()) {
+        if (r.edges.some((e) => e.to === rec.id)) {
+          linked = true;
+          break;
+        }
+      }
+    }
+    if (!linked) continue;
+    // An update of a node that is not loaded is not added even when linked.
+    if (c.kind === ChangeKind.UPDATE && !next.has(rec.id)) continue;
+    next.set(rec.id, rec);
+    if (!touched.includes(rec.id)) touched.push(rec.id);
+  }
+  return { records: next, touched };
 }
