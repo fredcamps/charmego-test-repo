@@ -32,18 +32,20 @@ export function DatabaseList() {
     const id = ++latest.current;
     try {
       const { names } = await rpc(DefinitionService.method.listDatabases, {});
+      let storesError: string | null = null;
       const lists = await Promise.all(
         names.map(async (database) => {
           try {
             return (await rpc(DefinitionService.method.listStores, { database })).stores;
-          } catch {
+          } catch (err) {
+            storesError ??= errorText(err);
             return [];
           }
         }),
       );
       if (id !== latest.current) return;
       setCatalog({ databases: names, stores: Object.fromEntries(names.map((n, i) => [n, lists[i]])) });
-      setError(null);
+      setError(storesError);
     } catch (err) {
       if (id === latest.current) setError(errorText(err));
     }

@@ -165,3 +165,9 @@ test("a server error is shown", async () => {
   const alert = await screen.findByRole("alert");
   expect(within(alert).getByText("ALREADY_EXISTS: store exists")).toBeInTheDocument();
 });
+
+test("a failed ListStores is shown while the databases still render", async () => {
+  await renderList({ "DefinitionService/ListStores": () => apiError(403, "PERMISSION_DENIED", "no access to shop") });
+  expect(await screen.findByRole("alert")).toHaveTextContent("PERMISSION_DENIED: no access to shop");
+  expect(screen.getByText("shop")).toBeInTheDocument();
+});
