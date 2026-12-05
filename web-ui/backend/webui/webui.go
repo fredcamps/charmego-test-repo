@@ -36,6 +36,7 @@ type Handler struct {
 	control pb.ControlServiceClient
 	log     *slog.Logger
 	mux     *http.ServeMux
+	hub     *hub
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -60,16 +61,23 @@ func New(opts Options, conn *grpc.ClientConn) (*Handler, error) {
 		opts: opts, conn: conn, aead: aead, log: opts.Log,
 		auth: pb.NewAuthServiceClient(conn), control: pb.NewControlServiceClient(conn),
 		mux: http.NewServeMux(), done: make(chan struct{}),
+		hub: newHub(conn, idleLinger, opts.Log),
 	}
 	h.mux.HandleFunc("POST /api/v1/login", h.handleLogin)
 	h.mux.HandleFunc("POST /api/v1/logout", h.handleLogout)
 	h.mux.HandleFunc("GET /api/v1/session", h.handleSession)
 	h.mux.HandleFunc("/api/v1/rpc/{service}/{method}", h.handleRPC)
+	h.mux.HandleFunc("GET /api/v1/events", h.handleEvents)
 	return h, nil
 }
 
 // Close ends upstream streams and SSE clients.
-func (h *Handler) Close() { h.closeOnce.Do(func() { close(h.done) }) }
+func (h *Handler) Close() {
+	h.closeOnce.Do(func() {
+		close(h.done)
+		h.hub.close()
+	})
+}
 
 func (h *Handler) now() time.Time { return h.opts.Now() }
 
