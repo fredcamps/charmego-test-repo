@@ -21,8 +21,12 @@ import "github.com/fredcamps/charmego"
 CHARMEGO_ADMIN_PASSWORD=change-me-now go run ./cmd/server
 
 # web backend (http://127.0.0.1:8080), in another terminal
-go run ./web-ui/backend
+go run ./web-ui/backend -static-dir ""
 ```
+
+`-static-dir ""` is needed until the frontend has been built (`npm run build`
+in `web-ui/frontend` creates `dist`, the default); a missing directory is a
+start-up error.
 
 See [docs/WEBUI.md](docs/WEBUI.md) for flags and deployment.
 

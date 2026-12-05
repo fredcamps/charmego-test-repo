@@ -14,8 +14,12 @@ check stays in CharmeGo. The library is `web-ui/backend/webui`; the program is
 CHARMEGO_ADMIN_PASSWORD=change-me-now go run ./cmd/server
 
 # 2. The web backend (default http://127.0.0.1:8080).
-go run ./web-ui/backend
+go run ./web-ui/backend -static-dir ""
 ```
+
+`-static-dir ""` is required until the frontend has been built: the default
+`web-ui/frontend/dist` must exist, and `npm run build` in `web-ui/frontend`
+creates it.
 
 SIGINT or SIGTERM stops the backend: open event streams end, then the HTTP
 server shuts down (10 s limit).
@@ -146,8 +150,8 @@ reloads does not reopen it.
   `"upstream unavailable"` (CharmeGo went away; sent with `retry: 5000`, so
   the browser waits 5 s).
 - **`error`** ends the stream for `UNAUTHENTICATED` (the session ended, for
-  example after a CharmeGo restart), `PERMISSION_DENIED`, or a missing
-  database. **Clients must not reconnect automatically after `error`**:
+  example after a CharmeGo restart), `PERMISSION_DENIED`, `INVALID_ARGUMENT`,
+  or a missing database. **Clients must not reconnect automatically after `error`**:
   log in again or fix the request first. A request with no valid session
   gets a plain 401 JSON response instead of a stream.
 
