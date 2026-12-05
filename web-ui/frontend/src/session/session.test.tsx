@@ -151,7 +151,7 @@ test("unreachable backend at start is shown with a retry", async () => {
 });
 
 test("layout shows a live stream error and the health badge", async () => {
-  fake = installFakeBackend({ session: () => admin });
+  fake = installFakeBackend({ session: () => admin, "DefinitionService/ListDatabases": () => ({ names: [] }) });
   renderApp("/");
   await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
   expect(screen.getByText("Health: unknown")).toBeInTheDocument();

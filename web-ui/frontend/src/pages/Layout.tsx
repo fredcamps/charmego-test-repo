@@ -3,6 +3,7 @@ import { NavLink, Outlet } from "react-router-dom";
 import { ServingStatus, type HealthResponse } from "../gen/charmego/v1/charmego_pb";
 import { useHealth, useLiveEvents } from "../live/live";
 import { useSession } from "../session/session";
+import { DatabaseList } from "../stores/DatabaseList";
 
 function HealthBadge({ health }: { health: HealthResponse | null }) {
   if (!health) return <span className="badge unknown">Health: unknown</span>;
@@ -46,10 +47,7 @@ export function Layout() {
         <NavLink to="/" end>
           Dashboard
         </NavLink>
-        <section className="databases">
-          <h2>Databases</h2>
-          <p className="muted">Loading databases…</p>
-        </section>
+        <DatabaseList />
         {session?.superuser && <NavLink to="/users">Users</NavLink>}
       </nav>
       <main className="content">
