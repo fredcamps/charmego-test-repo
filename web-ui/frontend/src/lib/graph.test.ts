@@ -94,14 +94,20 @@ test("applyChanges adds an insert linked to a loaded node, in either direction",
   expect(inc.records.has("n")).toBe(true);
 });
 
-test("applyChanges ignores an insert unrelated to the view and an update of an unloaded node", () => {
+test("applyChanges ignores an insert or update unrelated to the view", () => {
   const before = mapOf(node("a", false));
   const r = applyChanges(before, [
     change(ChangeKind.INSERT, node("x", false, [["y", 1]])),
-    change(ChangeKind.UPDATE, node("q", false, [["a", 1]])),
+    change(ChangeKind.UPDATE, node("q", false, [["y", 1]])),
   ]);
   expect([...r.records.keys()]).toEqual(["a"]);
   expect(r.touched).toEqual([]);
+});
+
+test("applyChanges adds an update of an unloaded node when it touches a loaded node", () => {
+  const r = applyChanges(mapOf(node("a", false)), [change(ChangeKind.UPDATE, node("q", false, [["a", 1]]))]);
+  expect([...r.records.keys()]).toEqual(["a", "q"]);
+  expect(r.touched).toEqual(["q"]);
 });
 
 test("applyChanges delete removes the node and edges pointing at it", () => {

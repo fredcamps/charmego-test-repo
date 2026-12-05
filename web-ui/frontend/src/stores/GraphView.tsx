@@ -141,7 +141,12 @@ export function GraphView({ nodes, edges, highlight, flash, onSelect }: GraphVie
     const t = setTimeout(() => {
       for (const id of flash) cy.getElementById(id).removeClass("flash");
     }, FLASH_MS);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      // A newer batch must not leave this batch's nodes stuck in the flash color.
+      const live = cyRef.current;
+      if (live) for (const id of flash) live.getElementById(id).removeClass("flash");
+    };
   }, [flash]);
 
   return <div ref={box} className="graph-canvas" role="img" aria-label="Graph" style={{ height: 480, border: "1px solid var(--border)", background: "var(--panel)" }} />;

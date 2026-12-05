@@ -117,8 +117,6 @@ export function applyChanges(
       }
     }
     if (!linked) continue;
-    // An update of a node that is not loaded is not added even when linked.
-    if (c.kind === ChangeKind.UPDATE && !next.has(rec.id)) continue;
     next.set(rec.id, rec);
     if (!touched.includes(rec.id)) touched.push(rec.id);
   }
