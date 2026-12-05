@@ -3,6 +3,7 @@ package webui
 import (
 	"net/http"
 	"slices"
+	"strconv"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -11,6 +12,8 @@ import (
 const (
 	pingEvery       = 15 * time.Second
 	sseWriteTimeout = 10 * time.Second // a client that does not read for this long is cut off
+
+	retryAfterUnavailable = 5 * time.Second // SSE retry sent with reset "upstream unavailable"
 )
 
 // handleEvents serves GET /api/v1/events?database=&store=&store=&stats=1 as
@@ -87,6 +90,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev, ok = <-stats:
 		}
 		if !ok {
+			// The hub dropped this stream (too slow, or shutting down) without
+			// a terminal event: tell the client it missed events.
+			write([]byte("event: reset\ndata: {\"reason\":\"" + resetLagged + "\"}\n\n"))
 			return
 		}
 		switch {
@@ -100,7 +106,11 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case ev.store != "" && len(stores) > 0 && !slices.Contains(stores, ev.store):
 			continue
 		}
-		if !write([]byte("event: "+ev.Name+"\ndata: "), ev.Data, []byte("\n\n")) {
+		var retry []byte
+		if ev.retry {
+			retry = []byte("retry: " + strconv.Itoa(int(retryAfterUnavailable/time.Millisecond)) + "\n")
+		}
+		if !write(retry, []byte("event: "+ev.Name+"\ndata: "), ev.Data, []byte("\n\n")) {
 			return
 		}
 		if ev.Name == "reset" || ev.Name == "error" {

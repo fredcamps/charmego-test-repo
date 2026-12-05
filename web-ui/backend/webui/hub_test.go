@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -151,5 +152,46 @@ func TestHub_slowSinkDropped(t *testing.T) {
 	}
 	if n := hb.upstreamCount(); n != 1 {
 		t.Fatalf("upstreamCount = %d, want 1 (the shared upstream survives)", n)
+	}
+}
+
+func TestHub_healthWhileDown(t *testing.T) {
+	h := newHarness(t)
+	hb := h.newHub(time.Second)
+	s := make(sink, sinkBuffer)
+	defer hb.subscribeHealth(s)()
+	if ev := recv(t, s, 3*time.Second); ev.Name != "health" || !strings.Contains(string(ev.Data), "SERVING_STATUS_SERVING") {
+		t.Fatalf("first health = %s %s", ev.Name, ev.Data)
+	}
+	h.stopCharmeGo()
+	ev := recv(t, s, 6*time.Second)
+	if ev.Name != "health" || !strings.Contains(string(ev.Data), "SERVING_STATUS_NOT_SERVING") {
+		t.Fatalf("health while down = %s %s", ev.Name, ev.Data)
+	}
+	// A new subscriber gets the current (down) value, not a stale SERVING.
+	s2 := make(sink, sinkBuffer)
+	defer hb.subscribeHealth(s2)()
+	if ev := recv(t, s2, 100*time.Millisecond); !strings.Contains(string(ev.Data), "SERVING_STATUS_NOT_SERVING") {
+		t.Fatalf("replayed health = %s", ev.Data)
+	}
+}
+
+func TestHub_statsClearedOnFailure(t *testing.T) {
+	h := newHarness(t)
+	hb := h.newHub(time.Second)
+	tok := h.token("admin", adminPassword)
+	s := make(sink, sinkBuffer)
+	defer hb.subscribeStats(tok, s)()
+	if ev := recv(t, s, 3*time.Second); ev.Name != "stats" {
+		t.Fatalf("first = %s", ev.Name)
+	}
+	h.stopCharmeGo()
+	time.Sleep(statsEvery + 500*time.Millisecond) // at least one failed poll
+	s2 := make(sink, sinkBuffer)
+	defer hb.subscribeStats(tok, s2)()
+	select {
+	case ev := <-s2:
+		t.Fatalf("stale stats replayed: %s %s", ev.Name, ev.Data)
+	case <-time.After(200 * time.Millisecond):
 	}
 }

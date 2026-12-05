@@ -15,8 +15,9 @@ import (
 )
 
 type sseEvent struct {
-	name string
-	data map[string]any
+	name  string
+	data  map[string]any
+	retry string
 }
 
 // sseStream reads the events of one GET /api/v1/events response.
@@ -57,6 +58,8 @@ func (h *harness) events(c *http.Client, query string) *sseStream {
 				ev = sseEvent{}
 			case strings.HasPrefix(line, "event: "):
 				ev.name = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "retry: "):
+				ev.retry = strings.TrimPrefix(line, "retry: ")
 			case strings.HasPrefix(line, "data: "):
 				_ = json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &ev.data)
 			}
@@ -347,4 +350,45 @@ func TestEvents_databaseDropped(t *testing.T) {
 		t.Fatalf("DATABASE_DROPPED events = %d, want 1", drops)
 	}
 	s.ended(t, 3*time.Second)
+}
+
+// dropSinks closes every sink of the hub's feeds of kind, as the hub does
+// with a sink that is too slow.
+func dropSinks(hb *hub, kind feedKind) {
+	hb.mu.Lock()
+	defer hb.mu.Unlock()
+	for _, f := range hb.feeds {
+		if f.key.kind != kind {
+			continue
+		}
+		for s := range f.sinks {
+			delete(f.sinks, s)
+			close(s)
+		}
+	}
+}
+
+func TestEvents_droppedSinkGetsReset(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	s := h.events(c, "database=default")
+	s.waitFor(t, "ready", 3*time.Second)
+	dropSinks(h.web.hub, feedHealth)
+	ev := s.waitFor(t, "reset", 3*time.Second)
+	if ev.data["reason"] != "lagged" {
+		t.Fatalf("reset = %v", ev.data)
+	}
+	s.ended(t, 3*time.Second)
+}
+
+func TestEvents_unavailableResetSetsRetry(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	s := h.events(c, "database=default")
+	s.waitFor(t, "ready", 3*time.Second)
+	h.stopCharmeGo()
+	ev := s.waitFor(t, "reset", 5*time.Second)
+	if ev.data["reason"] != "upstream unavailable" || ev.retry != "5000" {
+		t.Fatalf("reset = %v retry %q", ev.data, ev.retry)
+	}
 }

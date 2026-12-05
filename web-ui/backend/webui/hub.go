@@ -40,6 +40,7 @@ type sinkEvent struct {
 
 	// Routing metadata for the SSE handler's local filters; not sent.
 	store, database string
+	retry           bool // send "retry: 5000" with the event
 }
 
 // sink receives the events of one subscription. The hub closes it when the
@@ -263,8 +264,13 @@ func (h *hub) run(ctx context.Context, f *feed) {
 			return h.mon.Stats(bearer(ctx, f.key.token), &pb.StatsRequest{})
 		})
 	case feedHealth:
-		h.runPoll(ctx, f, "health", healthEvery, func(ctx context.Context) (proto.Message, error) {
-			return h.mon.Health(ctx, &pb.HealthRequest{})
+		h.runPoll(ctx, f, "health", healthEvery, func(pctx context.Context) (proto.Message, error) {
+			resp, err := h.mon.Health(pctx, &pb.HealthRequest{})
+			if err != nil && ctx.Err() == nil {
+				// CharmeGo cannot be reached: report it rather than go silent.
+				return &pb.HealthResponse{Status: pb.ServingStatus_SERVING_STATUS_NOT_SERVING}, nil
+			}
+			return resp, err
 		})
 	}
 }
@@ -320,7 +326,7 @@ func (h *hub) runWatch(ctx context.Context, f *feed) {
 
 // runPoll calls poll at once and then every interval, while f is open.
 // UNAUTHENTICATED and PERMISSION_DENIED end the feed with an error event;
-// other failures skip the tick.
+// other failures skip the tick and forget the cached value.
 func (h *hub) runPoll(ctx context.Context, f *feed, name string, every time.Duration, poll func(context.Context) (proto.Message, error)) {
 	tick := time.NewTicker(every)
 	defer tick.Stop()
@@ -336,6 +342,9 @@ func (h *hub) runPoll(ctx context.Context, f *feed, name string, every time.Dura
 			return
 		case err != nil:
 			h.log.Debug("upstream poll failed", "poll", name, "code", codeName(code))
+			h.mu.Lock()
+			f.last = nil // never replay a stale value to new sinks
+			h.mu.Unlock()
 		default:
 			h.broadcast(ctx, f, sinkEvent{Name: name, Data: marshal(msg)}, true)
 		}
@@ -363,5 +372,6 @@ func errorEvent(err error) sinkEvent {
 
 func resetEvent(reason string) sinkEvent {
 	b, _ := json.Marshal(map[string]string{"reason": reason})
-	return sinkEvent{Name: "reset", Data: b}
+	// Slow the browser's reconnects down while CharmeGo is unreachable.
+	return sinkEvent{Name: "reset", Data: b, retry: reason == resetUnavailable}
 }
