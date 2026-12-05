@@ -224,3 +224,17 @@ a {
 .error {
   color: var(--down);
 }
+
+.inline-form {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.inline-form label {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}

@@ -4,6 +4,7 @@ import { LiveProvider } from "./live/live";
 import { DashboardPage } from "./pages/DashboardPage";
 import { Layout } from "./pages/Layout";
 import { LoginPage } from "./pages/LoginPage";
+import { UsersPage } from "./pages/UsersPage";
 import { StorePage } from "./stores/StorePage";
 import { SessionProvider, useSession } from "./session/session";
 
@@ -21,11 +22,6 @@ export function AppProviders({ children }: { children: ReactNode }) {
       <LiveProvider>{children}</LiveProvider>
     </SessionProvider>
   );
-}
-
-// Placeholder, replaced by the users page.
-function UsersPage() {
-  return <h1>Users</h1>;
 }
 
 export function AppRoutes() {
