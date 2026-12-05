@@ -89,8 +89,14 @@ test("network failure of the session call", async () => {
 });
 
 test("an empty response parses as an empty message", async () => {
-  fake = installFakeBackend({ "DefinitionService/CreateDatabase": () => undefined });
-  await expect(rpc(DefinitionService.method.createDatabase, { name: "a" })).resolves.toBeDefined();
+  fake = installFakeBackend({});
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(null, { status: 204 })),
+  );
+  const created = await rpc(DefinitionService.method.listDatabases, {});
+  expect(created.$typeName).toBe("charmego.v1.ListDatabasesResponse");
+  expect(created.names).toEqual([]);
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response("", { status: 200 })),
