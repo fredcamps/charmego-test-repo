@@ -64,6 +64,7 @@ func New(opts Options, conn *grpc.ClientConn) (*Handler, error) {
 	h.mux.HandleFunc("POST /api/v1/login", h.handleLogin)
 	h.mux.HandleFunc("POST /api/v1/logout", h.handleLogout)
 	h.mux.HandleFunc("GET /api/v1/session", h.handleSession)
+	h.mux.HandleFunc("/api/v1/rpc/{service}/{method}", h.handleRPC)
 	return h, nil
 }
 
