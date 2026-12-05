@@ -5,9 +5,11 @@ import { DefinitionService, Engine, type DescribeStoreResponse } from "../gen/ch
 import { useLiveEvents, useLiveScope } from "../live/live";
 import { DetailsTab } from "./DetailsTab";
 import { RecordsTab } from "./RecordsTab";
+import { SearchTab } from "./SearchTab";
 
 // Cytoscape is large: load it only when a graph tab opens.
 const GraphTab = lazy(() => import("./GraphTab").then((m) => ({ default: m.GraphTab })));
+const AnalyticsTab = lazy(() => import("./AnalyticsTab").then((m) => ({ default: m.AnalyticsTab })));
 
 type Tab = { path: string; label: string };
 
@@ -82,7 +84,13 @@ export function StorePage() {
               <GraphTab database={database} store={store} />
             </Suspense>
           )}
-          {tab !== "details" && tab !== "records" && tab !== "graph" && <p className="muted">The {tab} view is not available yet.</p>}
+          {tab === "search" && <SearchTab key={`${database}/${store}`} database={database} store={store} info={info} />}
+          {tab === "analytics" && info.engine === Engine.GRAPH_OLAP && (
+            <Suspense fallback={<p className="muted">Loading analytics</p>}>
+              <AnalyticsTab database={database} store={store} info={info} />
+            </Suspense>
+          )}
+          {!["details", "records", "graph", "search"].includes(tab) && tab !== "analytics" && <p className="muted">The {tab} view is not available yet.</p>}
         </>
       )}
     </section>
