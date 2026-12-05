@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
 import { LiveProvider } from "./live/live";
+import { DashboardPage } from "./pages/DashboardPage";
 import { Layout } from "./pages/Layout";
 import { LoginPage } from "./pages/LoginPage";
 import { StorePage } from "./stores/StorePage";
@@ -22,10 +23,7 @@ export function AppProviders({ children }: { children: ReactNode }) {
   );
 }
 
-// Placeholders, replaced by the dashboard, store and users pages.
-function DashboardPage() {
-  return <h1>Dashboard</h1>;
-}
+// Placeholder, replaced by the users page.
 function UsersPage() {
   return <h1>Users</h1>;
 }
