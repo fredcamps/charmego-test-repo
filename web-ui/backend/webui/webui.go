@@ -9,6 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +60,15 @@ func New(opts Options, conn *grpc.ClientConn) (*Handler, error) {
 	if opts.Log == nil {
 		opts.Log = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	if opts.StaticDir != "" {
+		fi, err := os.Stat(opts.StaticDir)
+		if err != nil {
+			return nil, fmt.Errorf("static dir: %w", err)
+		}
+		if !fi.IsDir() {
+			return nil, fmt.Errorf("static dir %q is not a directory", opts.StaticDir)
+		}
+	}
 	h := &Handler{
 		opts: opts, conn: conn, aead: aead, log: opts.Log,
 		auth: pb.NewAuthServiceClient(conn), control: pb.NewControlServiceClient(conn),
@@ -68,8 +80,50 @@ func New(opts Options, conn *grpc.ClientConn) (*Handler, error) {
 	h.mux.HandleFunc("GET /api/v1/session", h.handleSession)
 	h.mux.HandleFunc("/api/v1/rpc/{service}/{method}", h.handleRPC)
 	h.mux.HandleFunc("GET /api/v1/events", h.handleEvents)
+	h.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONError(w, codes.NotFound, "no such endpoint")
+	})
+	if opts.StaticDir != "" {
+		h.mux.HandleFunc("/", h.handleStatic)
+	}
 	return h, nil
 }
+
+// handleStatic serves files from StaticDir. A GET for a path without a file
+// extension that matches no file gets index.html (client-side routes).
+func (h *Handler) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	rel := path.Clean("/" + r.URL.Path)
+	name := filepath.Join(h.opts.StaticDir, filepath.FromSlash(rel))
+	if fi, err := os.Stat(name); err != nil || fi.IsDir() {
+		if path.Ext(rel) != "" {
+			http.NotFound(w, r)
+			return
+		}
+		name = filepath.Join(h.opts.StaticDir, "index.html")
+	}
+	f, err := os.Open(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	if filepath.Base(name) == "index.html" {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	http.ServeContent(w, r, filepath.Base(name), fi.ModTime(), f)
+}
+
+const contentSecurityPolicy = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
 
 // Close ends upstream streams and SSE clients.
 func (h *Handler) Close() {
@@ -105,6 +159,11 @@ func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	sw := &statusWriter{ResponseWriter: w}
+	hd := sw.Header()
+	hd.Set("X-Content-Type-Options", "nosniff")
+	hd.Set("Referrer-Policy", "same-origin")
+	hd.Set("X-Frame-Options", "DENY")
+	hd.Set("Content-Security-Policy", contentSecurityPolicy)
 	if strings.HasPrefix(r.URL.Path, "/api/") && !(r.Method == http.MethodGet && r.URL.Path == "/api/v1/events") &&
 		r.Header.Get(csrfHeader) != "1" {
 		writeJSON(sw, http.StatusForbidden, apiError{Code: "PERMISSION_DENIED", Message: "missing X-CharmeGo-UI header"})

@@ -1,0 +1,158 @@
+# Web backend
+
+`web-ui/backend` is the HTTP backend of the web admin UI. It serves the
+frontend, a JSON API and live events (Server-Sent Events), and calls CharmeGo
+over gRPC with each logged-in user's own token. The token lives in an
+encrypted cookie, so the backend keeps no session state and every permission
+check stays in CharmeGo. The library is `web-ui/backend/webui`; the program is
+`web-ui/backend/main.go`.
+
+## Running
+
+```bash
+# 1. CharmeGo (default 127.0.0.1:9090). The admin password needs 8+ bytes.
+CHARMEGO_ADMIN_PASSWORD=change-me-now go run ./cmd/server
+
+# 2. The web backend (default http://127.0.0.1:8080).
+go run ./web-ui/backend
+```
+
+SIGINT or SIGTERM stops the backend: open event streams end, then the HTTP
+server shuts down (10 s limit).
+
+### Flags
+
+Each flag falls back to an environment variable, then to the default.
+
+| Flag | Environment | Default |
+|---|---|---|
+| `-listen` | `CHARMEGO_WEBUI_LISTEN` | `127.0.0.1:8080` |
+| `-charmego` | `CHARMEGO_WEBUI_UPSTREAM` | `127.0.0.1:9090` |
+| `-static-dir` | `CHARMEGO_WEBUI_STATIC` | `web-ui/frontend/dist` (empty disables static files) |
+| `-session-key` | `CHARMEGO_WEBUI_SESSION_KEY` | none: a random key and a warning |
+| `-tls-cert`, `-tls-key` | none | off; set both or neither |
+| `-secure-cookie` | none | on when TLS is set |
+
+The session key is 32 bytes, base64 encoded (`openssl rand -base64 32`). A
+missing `-static-dir` directory is a start-up error.
+
+## Deployment behind a load balancer
+
+- Give every backend instance the **same** session key. A cookie made by one
+  instance is then valid on all of them, so no sticky sessions are needed. A
+  cookie made with another key is treated as no session (401).
+- Keep CharmeGo on a private network; only the backend is exposed. Terminate
+  TLS at the load balancer or with `-tls-cert`/`-tls-key`, and set
+  `-secure-cookie` if TLS ends before the backend.
+- Turn off response buffering for `/api/v1/events` (the backend sends
+  `X-Accel-Buffering: no`) and allow long-lived connections.
+
+## Security
+
+- Cookie `charmego_session`: AES-256-GCM over `{token, username, superuser,
+  expiresAt}`, base64url; `HttpOnly`, `SameSite=Strict`, `Path=/`, `Secure`
+  when configured, expiring with the token.
+- **CSRF header:** every `/api/*` request except `GET /api/v1/events` needs
+  `X-CharmeGo-UI: 1`, else 403 `PERMISSION_DENIED`. No CORS headers are sent.
+- Every response carries `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: same-origin`, `X-Frame-Options: DENY` and a
+  `Content-Security-Policy` of `default-src 'self'; style-src 'self'
+  'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors
+  'none'`.
+- The request log has method, path, status, duration and username. Bodies,
+  cookies, tokens and passwords are never logged.
+- **TLS between the backend and CharmeGo is not implemented yet** (the
+  connection is plaintext; see `TODO_LIST.md`). Run both on one host or a
+  private network until it is.
+
+## Endpoints
+
+Bodies are JSON. Errors are `{"code": "NOT_FOUND", "message": "..."}` with
+the gRPC code name in `UPPER_SNAKE`. Any unmatched `/api/*` path returns 404
+`NOT_FOUND` as JSON.
+
+### Session
+
+```
+POST /api/v1/login    {"username":"admin","password":"..."}
+  200 {"username":"admin","superuser":true,"expiresAt":1796475433}  + Set-Cookie
+POST /api/v1/logout   -> 204, cookie cleared, token revoked in CharmeGo
+GET  /api/v1/session  -> 200 same body as login, or 401 UNAUTHENTICATED
+```
+
+### Generic RPC
+
+```
+POST /api/v1/rpc/{Service}/{Method}
+```
+
+The body is the protobuf request as JSON (field names as in the proto, unknown
+fields rejected, at most 8 MiB); the answer is the response as JSON with
+default values included. Allowed: every unary method of `DefinitionService`,
+`DataService`, `QueryService` and `ControlService`, plus
+`MonitorService/Health` and `MonitorService/Stats`. `AuthService/*` and
+`MonitorService/Watch` return 404. Only `Health` works without a session.
+
+```
+POST /api/v1/rpc/QueryService/Get
+{"database":"shop","store":"products","id":"p1"}
+-> 200 {"record": {...}}
+```
+
+### Status mapping
+
+| gRPC code | HTTP |
+|---|---|
+| `INVALID_ARGUMENT` | 400 |
+| `UNAUTHENTICATED` | 401 (the cookie is cleared) |
+| `PERMISSION_DENIED` | 403 |
+| `NOT_FOUND` | 404 |
+| `ALREADY_EXISTS`, `ABORTED` | 409 |
+| `FAILED_PRECONDITION` | 412 |
+| `RESOURCE_EXHAUSTED` | 413 |
+| `UNAVAILABLE`, CharmeGo unreachable | 503 |
+| anything else | 500 |
+
+A non-POST to an RPC path is 405; a malformed body is 400.
+
+### Live events
+
+```
+GET /api/v1/events?database=shop&store=products&store=orders&stats=1
+```
+
+`database` adds that database's record changes (limited to the `store`
+values, if any). `stats=1` adds statistics for superusers. Every stream also
+carries the catalog feed and health. Events:
+
+| Event | Payload | When |
+|---|---|---|
+| `ready` | `{}` | each requested feed is open |
+| `change` | `Change` (protojson) | a record changed |
+| `catalog` | `CatalogChange` | a database, store or grant changed |
+| `stats` | `StatsResponse` | every 2 s, superusers with `stats=1` |
+| `health` | `HealthResponse` | every 5 s |
+| `reset` | `{"reason": "..."}` | the stream must be reopened |
+| `error` | `{"code","message"}` | the stream is over |
+
+A `: ` comment heartbeat is sent every 15 s. Streams are shared: the backend
+opens one upstream feed per (session, database) and per session for the
+catalog and statistics, and keeps an idle feed for 10 s, so a tab that
+reloads does not reopen it.
+
+- **Health:** when CharmeGo is unreachable, `health` reports `NOT_SERVING`.
+- **`reset`** ends the stream; reconnect (the browser does this on its own).
+  Reasons: `"lagged"` (the client read too slowly), `"database dropped"`, and
+  `"upstream unavailable"` (CharmeGo went away; sent with `retry: 5000`, so
+  the browser waits 5 s).
+- **`error`** ends the stream for `UNAUTHENTICATED` (the session ended, for
+  example after a CharmeGo restart), `PERMISSION_DENIED`, or a missing
+  database. **Clients must not reconnect automatically after `error`**:
+  log in again or fix the request first. A request with no valid session
+  gets a plain 401 JSON response instead of a stream.
+
+### Static files
+
+When `-static-dir` is set, files are served from it. A `GET` for a path
+outside `/api/` with no file extension and no matching file returns
+`index.html` (client-side routes); a missing file with an extension is 404.
