@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { expect, test } from "vitest";
 import { FieldType, SchemaSchema } from "../gen/charmego/v1/charmego_pb";
-import { buildSchema, describeSchema, emptyDraft, type SchemaDraft } from "./schema";
+import { buildSchema, describeSchema, draftFromSchema, emptyDraft, hasCommaEnumValue, type SchemaDraft } from "./schema";
 
 const draft = (p: Partial<SchemaDraft>): SchemaDraft => ({ ...emptyDraft, ...p });
 const field = (name: string, type = FieldType.STRING, required = false, values = "") => ({ name, type, required, values });
@@ -80,4 +80,40 @@ test("describeSchema", () => {
     "edges: weight 0–10, directed",
     "unknown keys allowed",
   ]);
+});
+
+test("draftFromSchema round-trips through buildSchema", () => {
+  const s = create(SchemaSchema, {
+    fields: {
+      status: { type: FieldType.ENUM, values: ["open now", "closed"] },
+      name: { type: FieldType.STRING, required: true },
+    },
+    edges: { minWeight: 0, maxWeight: 10, directed: true },
+  });
+  const d = draftFromSchema(s);
+  expect(d.fields.map((f) => f.name)).toEqual(["name", "status"]);
+  expect(d.minWeight).toBe("0");
+  expect(d.maxWeight).toBe("10");
+  expect(d.directed).toBe("directed");
+  const r = buildSchema(d);
+  expect(r.errors).toEqual([]);
+  expect(r.schema).toEqual({
+    fields: {
+      name: { type: FieldType.STRING, required: true, values: [] },
+      status: { type: FieldType.ENUM, required: false, values: ["open now", "closed"] },
+    },
+    allowUnknown: false,
+    edges: { minWeight: 0, maxWeight: 10, directed: true },
+  });
+});
+
+test("hasCommaEnumValue detects values the editor cannot round-trip", () => {
+  const mk = (values: string[]) => create(SchemaSchema, { fields: { s: { type: FieldType.ENUM, values } } });
+  expect(hasCommaEnumValue(mk(["a,b"]))).toBe(true);
+  expect(hasCommaEnumValue(mk(["open now"]))).toBe(false);
+  expect(hasCommaEnumValue(undefined)).toBe(false);
+});
+
+test("draftFromSchema of undefined is the empty draft", () => {
+  expect(draftFromSchema(undefined)).toEqual(emptyDraft);
 });

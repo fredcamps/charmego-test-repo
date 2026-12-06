@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { errorText, rpc } from "../api/rpc";
 import {
   ChangeKind,
+  DefinitionService,
   Engine,
   Metric,
   QueryService,
@@ -9,8 +10,9 @@ import {
   type Record as Rec,
 } from "../gen/charmego/v1/charmego_pb";
 import { graphTraits, type GraphTraits } from "../lib/graph";
-import { describeSchema } from "../lib/schema";
+import { buildSchema, describeSchema, draftFromSchema, hasCommaEnumValue, type SchemaDraft } from "../lib/schema";
 import { useLiveEvents } from "../live/live";
+import { SchemaEditor } from "./SchemaEditor";
 
 const PAGE = 1000;
 const SAMPLE_MAX = 10000;
@@ -55,11 +57,25 @@ function Traits({ t }: { t: GraphTraits }) {
 }
 
 /** The store's description. Remounted (key) whenever the parent re-reads DescribeStore. */
-export function DetailsTab({ database, store, desc }: { database: string; store: string; desc: DescribeStoreResponse }) {
+export function DetailsTab({
+  database,
+  store,
+  desc,
+  onAltered,
+}: {
+  database: string;
+  store: string;
+  desc: DescribeStoreResponse;
+  onAltered: () => void;
+}) {
   const info = desc.store;
   const [delta, setDelta] = useState(0);
   const [traits, setTraits] = useState<GraphTraits | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<SchemaDraft | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const isGraph = info?.engine === Engine.GRAPH || info?.engine === Engine.GRAPH_OLAP;
   const total = Number(desc.recordCount);
 
@@ -96,6 +112,38 @@ export function DetailsTab({ database, store, desc }: { database: string; store:
   }, [database, store, isGraph, total]);
 
   if (!info) return null;
+
+  async function save(schema: ReturnType<typeof buildSchema>["schema"]) {
+    setSaving(true);
+    setSaveError(null);
+    try {
+      await rpc(DefinitionService.method.alterStoreSchema, { store: { database, store }, schema });
+      setDraft(null);
+      setConfirming(false);
+      onAltered();
+    } catch (err) {
+      setSaveError(errorText(err));
+      setConfirming(false);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function submit() {
+    if (!draft) return;
+    const built = buildSchema(draft);
+    if (built.errors.length > 0) {
+      setSaveError(built.errors.join("; "));
+      return;
+    }
+    setSaveError(null);
+    if (!built.schema) {
+      setConfirming(true);
+      return;
+    }
+    void save(built.schema);
+  }
+
   const schema = describeSchema(info.schema);
   const vector = info.engine === Engine.HNSW || info.engine === Engine.DISKANN;
   return (
@@ -123,6 +171,56 @@ export function DetailsTab({ database, store, desc }: { database: string; store:
             <li key={l}>{l}</li>
           ))}
         </ul>
+      )}
+      {draft === null && (
+        <button
+          type="button"
+          onClick={() => {
+            setSaveError(null);
+            setConfirming(false);
+            setDraft(draftFromSchema(info.schema));
+          }}
+        >
+          Edit schema
+        </button>
+      )}
+      {draft !== null && hasCommaEnumValue(info.schema) && (
+        <>
+          <p className="muted">This schema has enum values containing commas; change it through the API.</p>
+          <button type="button" onClick={() => setDraft(null)}>
+            Cancel
+          </button>
+        </>
+      )}
+      {draft !== null && !hasCommaEnumValue(info.schema) && (
+        <>
+          <SchemaEditor value={draft} onChange={setDraft} edges={isGraph} />
+          {confirming ? (
+            <div className="confirm">
+              <span>Remove the schema from {store}?</span>
+              <button type="button" disabled={saving} onClick={() => void save(undefined)}>
+                Confirm remove
+              </button>
+              <button type="button" onClick={() => setConfirming(false)}>
+                Back
+              </button>
+            </div>
+          ) : (
+            <div>
+              <button type="button" disabled={saving} onClick={submit}>
+                Save
+              </button>{" "}
+              <button type="button" onClick={() => setDraft(null)}>
+                Cancel
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      {saveError && (
+        <p className="error" role="alert">
+          {saveError}
+        </p>
       )}
       {isGraph && traits && <Traits t={traits} />}
       {error && (

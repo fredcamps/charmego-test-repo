@@ -92,3 +92,27 @@ export function describeSchema(s: Schema | undefined): string[] {
   if (s.allowUnknown) lines.push("unknown keys allowed");
   return lines;
 }
+
+/** True when an enum value contains a comma: the editor's comma-separated values field cannot round-trip it. */
+export function hasCommaEnumValue(s: Schema | undefined): boolean {
+  if (!s) return false;
+  return Object.values(s.fields).some((f) => f.type === FieldType.ENUM && f.values.some((v) => v.includes(",")));
+}
+
+/** The inverse of buildSchema: the editor's draft for an existing schema (empty draft when there is none). */
+export function draftFromSchema(s: Schema | undefined): SchemaDraft {
+  if (!s) return { ...emptyDraft, fields: [] };
+  const directed = s.edges?.directed;
+  return {
+    fields: Object.keys(s.fields)
+      .sort()
+      .map((name) => {
+        const f = s.fields[name];
+        return { name, type: f.type, required: f.required, values: f.type === FieldType.ENUM ? f.values.join(", ") : "" };
+      }),
+    allowUnknown: s.allowUnknown,
+    minWeight: s.edges?.minWeight !== undefined ? String(s.edges.minWeight) : "",
+    maxWeight: s.edges?.maxWeight !== undefined ? String(s.edges.maxWeight) : "",
+    directed: directed === undefined ? "any" : directed ? "directed" : "undirected",
+  };
+}

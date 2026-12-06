@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, useParams } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
-import { DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
+import { CatalogKind, DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
 import { useLiveEvents, useLiveScope } from "../live/live";
 import { DetailsTab } from "./DetailsTab";
 import { RecordsTab } from "./RecordsTab";
@@ -60,7 +60,12 @@ export function StorePage() {
   }, [load]);
 
   useLiveEvents((batch) => {
-    if (batch.some((ev) => ev.type === "ready")) void load();
+    const altered = (ev: (typeof batch)[number]) =>
+      ev.type === "catalog" &&
+      ev.catalog.kind === CatalogKind.STORE_ALTERED &&
+      ev.catalog.database === database &&
+      ev.catalog.store === store;
+    if (batch.some((ev) => ev.type === "ready" || altered(ev))) void load();
   });
 
   const info = desc?.store;
@@ -84,7 +89,7 @@ export function StorePage() {
               </NavLink>
             ))}
           </nav>
-          {tab === "details" && <DetailsTab key={version} database={database} store={store} desc={desc} />}
+          {tab === "details" && <DetailsTab key={version} database={database} store={store} desc={desc} onAltered={() => void load()} />}
           {tab === "records" && <RecordsTab database={database} store={store} info={info} />}
           {tab === "graph" && (
             <Suspense fallback={<p className="muted">Loading graph</p>}>
