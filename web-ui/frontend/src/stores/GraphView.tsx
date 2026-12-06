@@ -36,6 +36,8 @@ export type GraphViewProps = {
   onLayoutNotice?: (notice: string | null) => void;
   /** Node taps go to onSelect in every mode; the caller decides what a tap means. Delete applies in select mode only. */
   mode?: "select" | "connect" | "add";
+  /** Display only: node taps still select, but there are no edit modes, Delete key, or background and edge taps. */
+  readOnly?: boolean;
   onSelect: (id: string) => void;
   /** A tap on empty canvas, in model coordinates. */
   onTapBackground?: (pos: { x: number; y: number }) => void;
@@ -175,13 +177,15 @@ export function GraphView({
   status,
   relayout,
   onLayoutNotice,
-  mode = "select",
+  mode: modeProp = "select",
+  readOnly = false,
   onSelect,
   onTapBackground,
   onTapEdge,
   onDeleteKey,
   pending,
 }: GraphViewProps) {
+  const mode = readOnly ? "select" : modeProp;
   const box = useRef<HTMLDivElement>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
   // Cytoscape handlers are bound once; they read the latest callbacks through this ref.
@@ -197,15 +201,17 @@ export function GraphView({
     const cy = cytoscape({ container: box.current, elements: [], style: STYLE, wheelSensitivity: 0.3 });
     // Cytoscape stops the mousedown default, so a tap focuses the canvas for the Delete key.
     const focus = () => box.current?.focus();
-    cy.on("tap", (ev) => {
-      if (ev.target !== cy) return;
-      focus();
-      handlers.current.onTapBackground?.({ x: ev.position.x, y: ev.position.y });
-    });
-    cy.on("tap", "edge", (ev) => {
-      focus();
-      handlers.current.onTapEdge?.(ev.target.id());
-    });
+    if (!readOnly) {
+      cy.on("tap", (ev) => {
+        if (ev.target !== cy) return;
+        focus();
+        handlers.current.onTapBackground?.({ x: ev.position.x, y: ev.position.y });
+      });
+      cy.on("tap", "edge", (ev) => {
+        focus();
+        handlers.current.onTapEdge?.(ev.target.id());
+      });
+    }
     cy.on("tap", "node", (ev) => {
       focus();
       handlers.current.onSelect(ev.target.id());
@@ -329,7 +335,7 @@ export function GraphView({
   }, [flash]);
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (mode !== "select" || (e.key !== "Delete" && e.key !== "Backspace")) return;
+    if (readOnly || mode !== "select" || (e.key !== "Delete" && e.key !== "Backspace")) return;
     e.preventDefault();
     onDeleteKey?.();
   };

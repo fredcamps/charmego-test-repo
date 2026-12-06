@@ -11,6 +11,7 @@ import { SearchTab } from "./SearchTab";
 
 // Cytoscape is large: load it only when a graph tab opens.
 const GraphTab = lazy(() => import("./GraphTab").then((m) => ({ default: m.GraphTab })));
+const GraphPreview = lazy(() => import("./GraphPreview").then((m) => ({ default: m.GraphPreview })));
 const AnalyticsTab = lazy(() => import("./AnalyticsTab").then((m) => ({ default: m.AnalyticsTab })));
 
 type Tab = { path: string; label: string };
@@ -110,6 +111,11 @@ export function StorePage() {
               </Fragment>
             ))}
           </nav>
+          {tab === "details" && (info.engine === Engine.GRAPH || info.engine === Engine.GRAPH_OLAP) && (
+            <Suspense fallback={<p className="muted">Loading graph preview</p>}>
+              <GraphPreview key={`${database}/${store}`} database={database} store={store} />
+            </Suspense>
+          )}
           {tab === "details" && <DetailsTab key={version} database={database} store={store} desc={desc} onAltered={() => void load()} />}
           {tab === "records" && <RecordsTab database={database} store={store} info={info} />}
           {tab === "graph" && (

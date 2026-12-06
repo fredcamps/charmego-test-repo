@@ -7,6 +7,9 @@ import { SessionProvider } from "../session/session";
 import { FakeEventSource, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
 import { StorePage } from "./StorePage";
 
+// The preview mounts Cytoscape, which needs a canvas; these tests are about the tabs.
+vi.mock("./GraphPreview", () => ({ GraphPreview: () => null }));
+
 let fake: FakeBackend;
 afterEach(() => fake?.restore());
 

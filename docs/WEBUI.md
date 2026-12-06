@@ -178,6 +178,61 @@ page to see their changes. Open database and store pages follow a rename
 through the live `catalog` events and show "This database was deleted" with a
 link back to `/databases` after a delete.
 
+### Store pages
+
+A store page has the tabs `Details | Records | Search | Graph`, plus
+`| Analytics` for `graph-olap`. Graph appears only for the `graph` and
+`graph-olap` engines. The current tab is plain text; the others are links, and
+a store URL with no tab shows Details. Search rows have Edit and Delete
+buttons next to each hit; like the Records tab, they save at once.
+
+**Details preview.** For graph stores the Details tab shows a read-only
+preview above the store details: up to 200 nodes (the first page of `List`),
+kept current by live changes (a change that would add a node beyond 200 is
+ignored). Clicking a node shows its key, metadata and edges in a side panel
+with no inputs. The link `Open in Graph tab` goes to
+`/db/<db>/<store>/graph`. The preview code is loaded only for graph stores.
+
+### Graph canvas editor
+
+`/db/<db>/<store>/graph` draws the store as a graph (Cytoscape) and edits it
+on the canvas. It loads 500 nodes, then 1000 more per `Load more`, up to
+10000; neighbours that are not loaded appear as dashed placeholders, and
+`Expand` fetches them. Text search highlights matches.
+
+- **Modes:** Select (click a node or edge to inspect it; Delete or Backspace
+  removes the selection), Connect (click a source node, then a target, to add
+  an edge) and Add node (click empty canvas, then type the new key).
+- **Inspector:** edits metadata (typed by the store schema), edge weight and
+  edge target, and has Revert and Delete for the selection.
+- **Pending changes:** every edit stays in memory and is drawn on the canvas
+  (new elements green, changed ones with a yellow border, deleted ones faded
+  red). The toolbar shows `N unsaved changes`. Live updates keep pending
+  changes; a record that changed on the server meanwhile is marked.
+- **Save** sends all pending changes as **one** `DataService/Batch`, so it is
+  all-or-nothing. Before sending, it checks each changed record against the
+  server; if one changed since you loaded it, Save stops with
+  `<id> changed since you loaded it; reload it or discard your change.`
+  More than 1000 operations are refused (`Too many changes for one save`).
+  If the server rejects the batch with another error, it is shown as
+  `<id>: CODE: message`, the id being the record of the failing operation.
+  Editing is paused while the save runs.
+- **Discard** drops all pending changes after an inline confirmation.
+- **Leave guard:** leaving the page (links, back button) or closing the browser
+  tab with pending changes asks `You have unsaved graph changes. Leave and lose
+  them?`.
+- **Layout:** the first load uses `fcose` (force-directed) and fits the view;
+  above 1000 nodes it uses a grid and says so. `Re-layout` runs a full force
+  layout; above 1000 nodes it asks first. Nodes added later are placed next to
+  their neighbours without moving the rest.
+
+### Theme
+
+The UI follows the Go brand colours: header bar `#007D9C` with white text and
+a `#00ADD8` stripe, accent `#00ADD8`, success `#00A29C`, error `#CE3262`,
+warning `#FDDD00`, text `#202224`, all as CSS variables. White text is never
+put on `#00ADD8` or `#00A29C`.
+
 ### Static files
 
 When `-static-dir` is set, files are served from it. A `GET` for a path

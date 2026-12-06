@@ -1,10 +1,13 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, expect, test } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { LiveProvider } from "../live/live";
 import { SessionProvider } from "../session/session";
 import { FakeEventSource, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
 import { StorePage } from "./StorePage";
+
+// The preview mounts Cytoscape, which needs a canvas; these tests are about the tabs.
+vi.mock("./GraphPreview", () => ({ GraphPreview: () => null }));
 
 let fake: FakeBackend;
 afterEach(() => fake?.restore());
