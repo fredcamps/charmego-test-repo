@@ -76,3 +76,16 @@ test("compareIds", () => {
   expect(compareIds(Engine.GRAPH)("9", "10")).toBeGreaterThan(0);
   expect(compareIds(Engine.GRAPH_OLAP)("a", "b")).toBeLessThan(0);
 });
+
+test("vector IDs are normalized and graph edge targets are trimmed", () => {
+  expect(buildRecord(draft({ id: "007" }), Engine.HNSW, 2).record?.id).toBe("7");
+  const g = buildRecord(
+    draft({ id: "a", vector: "", edges: [{ to: " b ", weight: "1" }] }),
+    Engine.GRAPH,
+    0,
+  );
+  expect(g.record?.edges).toEqual([{ to: "b", weight: 1 }]);
+  expect(buildRecord(draft({ id: "a", vector: "", edges: [{ to: "  ", weight: "1" }] }), Engine.GRAPH, 0).errors).toEqual([
+    "Edge target must not be empty",
+  ]);
+});

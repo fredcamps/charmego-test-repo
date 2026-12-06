@@ -24,9 +24,10 @@ export function buildRecord(
 ): { record?: MessageInitShape<typeof RecordSchema>; errors: string[] } {
   const errors: string[] = [];
   const vectorStore = isVectorEngine(engine);
-  const id = d.id.trim();
+  let id = d.id.trim();
   if (vectorStore) {
     if (!/^\d+$/.test(id) || BigInt(id) > MAX_UINT64) errors.push("ID must be a base-10 unsigned integer");
+    else id = BigInt(id).toString();
   } else if (id === "") {
     errors.push("ID must not be empty");
   }
@@ -59,8 +60,9 @@ export function buildRecord(
       const w = e.weight.trim();
       const weight = w === "" ? NaN : Number(w);
       if (!Number.isFinite(weight)) errors.push(`Edge weight is not a number: "${e.weight}"`);
-      if (e.to === "") errors.push("Edge target must not be empty");
-      edges.push({ to: e.to, weight });
+      const to = e.to.trim();
+      if (to === "") errors.push("Edge target must not be empty");
+      edges.push({ to, weight });
     }
   }
 
