@@ -3,14 +3,13 @@ import { Engine, type Record as Rec, type Schema } from "../gen/charmego/v1/char
 import { edgesOf } from "../lib/graph";
 import {
   addEdge,
-  addNode,
   currentRecords,
   edgeIdFor,
   type Edits,
   listingRecord,
   removeEdge,
-  revert,
   rewire,
+  setDirected,
   setEdgeWeight,
   setMetadata,
 } from "../lib/graphEdit";
@@ -40,7 +39,7 @@ type Props = {
   /** True while a save runs: every control is disabled. */
   disabled?: boolean;
   onRevert: (id: string) => void;
-  /** Deletes the selection. */
+  /** Deletes the selected node. */
   onDelete: () => void;
   /** Turns on picking a new target for an edge by clicking a node (null: off). */
   onPickTarget: (edgeId: string | null) => void;
@@ -57,9 +56,10 @@ export function GraphInspector(p: Props) {
   useEffect(() => setError(null), [key]);
   if (p.selection === null) return null;
   // Applies an edit; graphEdit refusals ("Record x not found") show inline.
-  const apply = (fn: () => Edits, select?: Selection) => {
+  const apply = (fn: () => Edits, select?: Selection | ((next: Edits) => Selection)) => {
     try {
-      p.onChange(fn(), select);
+      const next = fn();
+      p.onChange(next, typeof select === "function" ? select(next) : select);
       setError(null);
     } catch (err) {
       setError(message(err));
@@ -86,7 +86,8 @@ export function GraphInspector(p: Props) {
 type Inner = Props & {
   id: string;
   byId: Map<string, Rec>;
-  apply: (fn: () => Edits, select?: Selection) => void;
+  /** Applies an edit; select (or select of the new edits) is what the inspector shows next. */
+  apply: (fn: () => Edits, select?: Selection | ((next: Edits) => Selection)) => void;
   setError: (m: string | null) => void;
 };
 
@@ -127,7 +128,7 @@ function NodeInspector(p: Inner) {
       <Status edits={p.edits} id={p.id} />
       {!deleted && (
         <>
-          <Directed {...p} rec={rec} />
+          <Direction {...p} rec={rec} />
           <NodeMetadata {...p} rec={rec} />
           <h3>Outgoing edges</h3>
           {rec.edges.length === 0 && <p className="muted">none</p>}
@@ -144,24 +145,31 @@ function NodeInspector(p: Inner) {
   );
 }
 
-/** Directed for loaded nodes is shown only; a new node with no edges can switch. */
-function Directed(p: Inner & { rec: Rec }) {
-  const forced = p.schema?.edges?.directed;
-  const isNew = p.edits.pending.get(p.id)?.kind === "new";
-  if (!isNew) return <p>{p.rec.directed ? "Directed" : "Undirected"}</p>;
-  const linked = p.rec.edges.length > 0 || [...p.byId.values()].some((r) => r.edges.some((e) => e.to === p.id));
+/**
+ * The directed flag of rec, which every edge it lists follows; disabled when the schema fixes it.
+ * edgeTo: the inspected edge's other end, which the inspector follows (the switch changes its ID).
+ */
+function Direction(p: Inner & { rec: Rec; edgeTo?: string }) {
+  const edgeTo = p.edgeTo;
+  const follow =
+    edgeTo === undefined
+      ? undefined
+      : (next: Edits): Selection => ({ kind: "edge", id: edgeIdFor(currentRecords(next, p.loaded), p.rec.id, edgeTo) });
   return (
-    <label>
-      <input
-        type="checkbox"
-        checked={p.rec.directed}
-        disabled={forced !== undefined || linked}
-        onChange={(ev) =>
-          p.apply(() => addNode(revert(p.edits, p.id), p.loaded, p.id, ev.target.checked, p.rec.metadata), { kind: "node", id: p.id })
-        }
-      />{" "}
-      Directed
-    </label>
+    <div>
+      <label>
+        Direction{" "}
+        <select
+          value={p.rec.directed ? "directed" : "undirected"}
+          disabled={p.schema?.edges?.directed !== undefined}
+          onChange={(ev) => p.apply(() => setDirected(p.edits, p.loaded, p.rec.id, ev.target.value === "directed"), follow)}
+        >
+          <option value="directed">directed</option>
+          <option value="undirected">undirected</option>
+        </select>
+      </label>{" "}
+      <span className="muted">Changes every edge of {p.rec.id}.</span>
+    </div>
   );
 }
 
@@ -306,7 +314,8 @@ function EdgeInspector(p: Inner & { records: Rec[] }) {
   }
   const owner = listingRecord(p.loaded, p.edits, p.id);
   const other = owner === edge.source ? edge.target : edge.source;
-  const weight = p.byId.get(owner)?.edges.find((x) => x.to === other)?.weight ?? edge.weight;
+  const ownerRec = p.byId.get(owner);
+  const weight = ownerRec?.edges.find((x) => x.to === other)?.weight ?? edge.weight;
   const picking = p.picking === p.id;
   return (
     <>
@@ -314,6 +323,7 @@ function EdgeInspector(p: Inner & { records: Rec[] }) {
         Edge {owner} {edge.directed ? "→" : "—"} {other}
       </h2>
       <Status edits={p.edits} id={owner} />
+      {ownerRec && <Direction {...p} rec={ownerRec} edgeTo={other} />}
       <div className="inline-form">
         <span aria-hidden="true">Weight</span>
         <WeightField label="Weight" weight={weight} onWeight={(w) => p.apply(() => setEdgeWeight(p.edits, p.loaded, p.id, w))} />
@@ -336,7 +346,7 @@ function EdgeInspector(p: Inner & { records: Rec[] }) {
         <button aria-pressed={picking} onClick={() => p.onPickTarget(picking ? null : p.id)}>
           Pick target
         </button>
-        <button onClick={p.onDelete}>Delete edge</button>
+        <button onClick={() => p.apply(() => removeEdge(p.edits, p.loaded, p.id), null)}>Remove edge</button>
         {p.edits.pending.has(owner) && <button onClick={() => p.onRevert(owner)}>Revert</button>}
       </div>
     </>

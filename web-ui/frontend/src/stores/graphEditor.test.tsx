@@ -732,3 +732,89 @@ test("a connect whose Get is still pending is dropped by Discard", async () => {
   expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
   expect(edgeList()).toEqual(["a>z"]);
 });
+
+// a and b undirected, mirrored: one undirected edge a–b that a lists.
+const urec = (id: string, to: string[] = []) => ({ ...rec(id, to), directed: false });
+const undirectedPair = { "QueryService/List": () => ({ records: [urec("a", ["b"]), urec("b", ["a"])], nextPageToken: "" }) };
+const uab = "u\u0000a\u0000b";
+
+test("edge inspector changes the source node's direction", async () => {
+  const user = await renderEditor(undirectedPair);
+  act(() => props().onTapEdge!(uab));
+  const direction = within(inspector()).getByLabelText("Direction");
+  expect(direction).toHaveValue("undirected");
+  expect(within(inspector()).getByText("Changes every edge of a.")).toBeInTheDocument();
+  await user.selectOptions(direction, "directed");
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  expect(props().edges).toEqual([expect.objectContaining({ source: "a", target: "b", directed: true })]);
+  expect(props().status?.get("a")).toBe("changed");
+  expect(props().status?.has("b")).toBe(false);
+  // The inspector follows the edge, whose ID changed with its direction.
+  expect(within(inspector()).getByRole("heading", { name: "Edge a → b" })).toBeInTheDocument();
+  expect(within(inspector()).getByLabelText("Direction")).toHaveValue("directed");
+});
+
+test("direction is disabled when the schema fixes it", async () => {
+  await renderEditor(
+    { "QueryService/List": () => ({ records: [rec("a", ["b"]), rec("b")], nextPageToken: "" }) },
+    { schema: { fields: {}, allowUnknown: true, edges: { directed: true } } },
+  );
+  act(() => props().onTapEdge!("d\u0000a\u0000b"));
+  expect(within(inspector()).getByLabelText("Direction")).toBeDisabled();
+  act(() => props().onSelect("a"));
+  expect(within(inspector()).getByLabelText("Direction")).toBeDisabled();
+});
+
+test("the node inspector's direction applies to loaded nodes too", async () => {
+  const user = await renderEditor(undirectedPair);
+  act(() => props().onSelect("b"));
+  expect(within(inspector()).getByText("Changes every edge of b.")).toBeInTheDocument();
+  await user.selectOptions(within(inspector()).getByLabelText("Direction"), "directed");
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  expect(props().status?.get("b")).toBe("changed");
+});
+
+test("clicking an edge offers direction, weight and remove", async () => {
+  await renderEditor(undirectedPair);
+  act(() => props().onTapEdge!(uab));
+  expect(within(inspector()).getByRole("combobox", { name: "Direction" })).toBeInTheDocument();
+  expect(within(inspector()).getByLabelText("Weight")).toBeInTheDocument();
+  expect(within(inspector()).getByRole("button", { name: "Remove edge" })).toBeInTheDocument();
+});
+
+test("edge weight edit", async () => {
+  const user = await renderEditor(undirectedPair);
+  act(() => props().onTapEdge!(uab));
+  const weight = within(inspector()).getByLabelText("Weight");
+  await user.clear(weight);
+  await user.type(weight, "3");
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  expect(props().edges).toEqual([expect.objectContaining({ source: "a", target: "b", weight: 3 })]);
+  expect(props().status?.get("a")).toBe("changed");
+});
+
+test("remove edge", async () => {
+  const user = await renderEditor(undirectedPair);
+  act(() => props().onTapEdge!(uab));
+  await user.click(within(inspector()).getByRole("button", { name: "Remove edge" }));
+  expect(props().edges).toEqual([]);
+  expect(screen.queryByRole("complementary", { name: "Inspector" })).not.toBeInTheDocument();
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+});
+
+test("weight outside the schema range disables Save", async () => {
+  const user = await renderEditor(
+    { "QueryService/List": () => ({ records: [rec("a", ["b"]), rec("b")], nextPageToken: "" }) },
+    { schema: { fields: {}, allowUnknown: true, edges: { maxWeight: 5 } } },
+  );
+  act(() => props().onTapEdge!("d\u0000a\u0000b"));
+  const weight = within(inspector()).getByLabelText("Weight");
+  await user.clear(weight);
+  await user.type(weight, "9");
+  expect(screen.getAllByText('a: edge to "b": weight 9 is outside the schema range').length).toBeGreaterThan(0);
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  await user.clear(weight);
+  await user.type(weight, "4");
+  expect(screen.queryByText(/outside the schema range/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
+});

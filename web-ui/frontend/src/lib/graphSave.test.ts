@@ -2,7 +2,7 @@ import { create } from "@bufbuild/protobuf";
 import { afterEach, describe, expect, test } from "vitest";
 import { RecordSchema, type Record as Rec } from "../gen/charmego/v1/charmego_pb";
 import { apiError, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
-import { addEdge, addNode, deleteNode, noEdits, setMetadata } from "./graphEdit";
+import { addEdge, addNode, deleteNode, noEdits, setDirected, setMetadata } from "./graphEdit";
 import { BATCH_LIMIT, buildBatch, conflicts, SaveError, saveEdits } from "./graphSave";
 
 const node = (id: string, directed: boolean, edges: [string, number][] = [], metadata: Record<string, string> = {}): Rec =>
@@ -38,6 +38,17 @@ describe("buildBatch", () => {
   test("a new node without edges gets only check and insert", () => {
     const { operations } = buildBatch(addNode(noEdits, loadedOf(), "n", true, {}));
     expect(kinds(operations)).toEqual(["check", "insert"]);
+  });
+
+  test("a direction switch writes an update with the new directed flag and a metadata check", () => {
+    const loaded = loadedOf(node("a", false, [["b", 2]], { k: "1" }), node("b", false, [["a", 2]]));
+    const { operations, owners } = buildBatch(setDirected(noEdits, loaded, "a", true));
+    expect(kinds(operations)).toEqual(["check", "update"]);
+    expect(owners).toEqual(["a", "a"]);
+    const [check, up] = operations.map((o) => o.op?.value) as any[];
+    expect(check).toMatchObject({ id: "a", exists: true, matchMetadata: true, metadata: { k: "1" } });
+    expect(up).toMatchObject({ id: "a", directed: true, metadata: { k: "1" } });
+    expect(up.edges.map((x: any) => [x.to, x.weight])).toEqual([["b", 2]]);
   });
 
   test("deleted node adds only a delete", () => {

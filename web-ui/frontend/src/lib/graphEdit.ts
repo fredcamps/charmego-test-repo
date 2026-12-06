@@ -31,14 +31,15 @@ function current(e: Edits, loaded: Map<string, Rec>, id: string): Rec | undefine
  * Undirected relations are mirrored, and the server's Update replaces a node's relations and
  * their mirrors, so pending undirected records must agree on every edge between them. The copy
  * first takes, for each other pending undirected record, that record's entry for id; afterwards
- * each other pending undirected record takes the new record's entry for it. No other record is
- * added to pending; base is the loaded record, recorded once.
+ * each other pending undirected record takes the new record's entry for it. A loaded record also
+ * loses the mirrors the server drops when a pending record switches to directed. No other record
+ * is added to pending; base is the loaded record, recorded once.
  */
 function touch(e: Edits, loaded: Map<string, Rec>, id: string, change: (r: Rec) => void): Edits {
   const p = e.pending.get(id);
   const from = p?.record ?? loaded.get(id);
   if (!from || p?.kind === "deleted") throw new Error(`Record ${id} not found`);
-  const record = clone(RecordSchema, mirrorsFromPending(e, from, true));
+  const record = clone(RecordSchema, mirrorsFromPending(e, p ? from : withoutSwitchedMirrors(e, loaded, from), true));
   change(record);
   const pending = new Map(e.pending);
   pending.set(id, { kind: p?.kind === "new" ? "new" : "changed", record });
@@ -61,6 +62,9 @@ function withBase(base: Map<string, Rec>, loaded: Map<string, Rec>, id: string, 
 
 /** A pending record whose undirected edges the other ends mirror: undirected and not deleted. */
 const mirrors = (q: { kind: PendingKind; record: Rec }) => !q.record.directed && q.kind !== "deleted";
+
+/** Whether r has an edge to `to`. */
+const lists = (r: Rec | undefined, to: string) => r !== undefined && r.edges.some((x) => x.to === to);
 
 /** r's weight for its (first) edge to target, or undefined when it has none. */
 function entryFor(r: Rec, target: string): number | undefined {
@@ -101,6 +105,22 @@ function mirrorsFromPending(e: Edits, r: Rec, add: boolean): Rec {
   return out;
 }
 
+/**
+ * r (a loaded record, when undirected) without its entries for pending records the server will
+ * switch from undirected to directed: their Update drops the mirrors of their relations. Only
+ * entries the switched record's loaded version mirrors are dropped; r's own edges stay.
+ */
+function withoutSwitchedMirrors(e: Edits, loaded: Map<string, Rec>, r: Rec): Rec {
+  if (r.directed) return r;
+  let out = r;
+  for (const [src, q] of e.pending) {
+    const was = loaded.get(src);
+    if (src === r.id || q.kind === "deleted" || !q.record.directed || !was || was.directed || !lists(was, r.id)) continue;
+    out = withEntry(out, src, undefined, false);
+  }
+  return out;
+}
+
 export function addNode(
   e: Edits,
   loaded: Map<string, Rec>,
@@ -130,14 +150,53 @@ export function addEdge(e: Edits, loaded: Map<string, Rec>, from: string, to: st
   });
 }
 
+/**
+ * Sets the directed flag of record id and keeps its edges. The mirrors follow: becoming directed,
+ * every other pending undirected record drops its entry for id (loaded ends drop it in the view
+ * only). Becoming undirected, id first lists back every undirected record that lists it, then
+ * every other pending undirected target gains id with the same weight (loaded ends match in the
+ * view only). The same direction returns e.
+ */
+export function setDirected(e: Edits, loaded: Map<string, Rec>, id: string, directed: boolean): Edits {
+  const was = current(e, loaded, id);
+  if (!was || e.pending.get(id)?.kind === "deleted") throw new Error(`Record ${id} not found`);
+  if (was.directed === directed) return e;
+  if (!directed) {
+    // The server keeps an undirected record's edge to id, and would mirror it only one way.
+    const listers = currentRecords(e, loaded).filter(
+      (r) => r.id !== id && !r.directed && e.pending.get(r.id)?.kind !== "deleted" && lists(r, id),
+    );
+    return touch(e, loaded, id, (r) => {
+      r.directed = false;
+      for (const l of listers) if (!lists(r, l.id)) r.edges.push(create(EdgeSchema, { to: l.id, weight: entryFor(l, id)! }));
+    });
+  }
+  const out = touch(e, loaded, id, (r) => {
+    r.directed = true;
+  });
+  const pending = new Map(out.pending);
+  for (const [t, q] of out.pending) {
+    if (t === id || !mirrors(q)) continue;
+    const r = withEntry(q.record, id, undefined, false);
+    if (r !== q.record) pending.set(t, { ...q, record: r });
+  }
+  return { ...out, pending };
+}
+
+/** The schema's weight problems of r's edges, worded as the server words them. */
+export function weightProblems(r: Rec, rule: { minWeight?: number; maxWeight?: number } | undefined): string[] {
+  if (!rule) return [];
+  return r.edges
+    .filter((x) => (rule.minWeight !== undefined && x.weight < rule.minWeight) || (rule.maxWeight !== undefined && x.weight > rule.maxWeight))
+    .map((x) => `edge to "${x.to}": weight ${x.weight} is outside the schema range`);
+}
+
 /** Splits an edgesOf ID into its listing candidates: [source, other end] for directed, [a, b] for undirected. */
 function edgeEnds(edgeId: string): { undirected: boolean; a: string; b: string } {
   const [kind, a, b] = edgeId.split("\u0000");
   if ((kind !== "u" && kind !== "d") || a === undefined || b === undefined) throw new Error(`Bad edge ${edgeId}`);
   return { undirected: kind === "u", a, b };
 }
-
-const lists = (r: Rec | undefined, to: string) => r !== undefined && r.edges.some((x) => x.to === to);
 
 /**
  * The ID of the record whose edges hold the edge. For undirected edges between two loaded
@@ -241,11 +300,12 @@ export function markOnServer(e: Edits, marks: Iterable<[string, ServerMark | nul
  * Loaded records with pending applied (deleted ones included, for display), then new records.
  * The server mirrors undirected edges, so a loaded undirected record's existing entry for a
  * pending undirected (not deleted) record is matched to that record's entry back: same weight, or
- * removed (on a copy; it is not added to pending). Pending records already agree with each other.
+ * removed (on a copy; it is not added to pending); its mirror of a pending record switched to
+ * directed is dropped. Pending records already agree with each other.
  */
 export function currentRecords(e: Edits, loaded: Map<string, Rec>): Rec[] {
   const out: Rec[] = [];
-  for (const [id, r] of loaded) out.push(e.pending.get(id)?.record ?? mirrorsFromPending(e, r, false));
+  for (const [id, r] of loaded) out.push(e.pending.get(id)?.record ?? mirrorsFromPending(e, withoutSwitchedMirrors(e, loaded, r), false));
   for (const [id, p] of e.pending) if (!loaded.has(id)) out.push(p.record);
   return out;
 }

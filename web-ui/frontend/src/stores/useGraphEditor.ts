@@ -16,6 +16,7 @@ import {
   revert,
   rewire,
   type ServerMark,
+  weightProblems,
 } from "../lib/graphEdit";
 import { conflicts, fetchRecords, SaveError, saveEdits, type StoreRef } from "../lib/graphSave";
 import { draftOf, schemaProblems } from "../lib/record";
@@ -74,7 +75,9 @@ export function useGraphEditor({
   const problems = useMemo(
     () =>
       [...edits.pending].flatMap(([id, p]) =>
-        p.kind === "deleted" ? [] : schemaProblems(draftOf(p.record), schema).map((m) => `${id}: ${m}`),
+        p.kind === "deleted"
+          ? []
+          : [...schemaProblems(draftOf(p.record), schema), ...weightProblems(p.record, schema?.edges)].map((m) => `${id}: ${m}`),
       ),
     [edits, schema],
   );

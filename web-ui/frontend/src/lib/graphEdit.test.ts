@@ -16,9 +16,11 @@ import {
   retargetEdge,
   rewire,
   revert,
+  setDirected,
   setEdgeWeight,
   setMetadata,
   type Edits,
+  weightProblems,
 } from "./graphEdit";
 import { buildBatch } from "./graphSave";
 
@@ -415,4 +417,91 @@ test("rewire retargets the edge and returns its new id; a missing edge throws", 
   expect(r.edgeId).toBe(`d\u0000a\u0000c`);
   expect(edgesTo(currentRecords(r.edits, loaded).find((x) => x.id === "a"))).toEqual([["c", 2]]);
   expect(() => rewire(noEdits, loaded, `d\u0000a\u0000z`, "c")).toThrow("Edge a → z not found");
+});
+
+describe("setDirected", () => {
+  const rec = (e: Edits, loaded: Map<string, Rec>, id: string) => currentRecords(e, loaded).find((r) => r.id === id);
+
+  test("undirected → directed drops pending mirrors", () => {
+    const loaded = loadedOf(node("a", false, [["b", 2]]), node("b", false, [["a", 2]]));
+    let e = setMetadata(noEdits, loaded, "a", { k: "1" });
+    e = setMetadata(e, loaded, "b", { k: "2" });
+    e = setDirected(e, loaded, "a", true);
+    expect(e.pending.get("a")?.record.directed).toBe(true);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 2]]);
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([]);
+    expect(editView(e, loaded).edges).toEqual([expect.objectContaining({ id: d("a", "b"), source: "a", target: "b", directed: true })]);
+  });
+
+  test("undirected → directed with a loaded other end", () => {
+    const loaded = loadedOf(node("a", false, [["b", 2]]), node("b", false, [["a", 2]]));
+    const e = setDirected(noEdits, loaded, "a", true);
+    expect([...e.pending.keys()]).toEqual(["a"]);
+    expect(edgesTo(rec(e, loaded, "b"))).toEqual([]);
+    expect(loaded.get("b")?.edges).toHaveLength(1);
+    const edges = editView(e, loaded).edges;
+    expect(edges.map((x) => x.id)).toEqual([d("a", "b")]);
+    expect(edges.some((x) => x.source === "b")).toBe(false);
+    // Touching b later writes it without the dropped mirror.
+    const e2 = setMetadata(e, loaded, "b", { k: "1" });
+    expect(edgesTo(e2.pending.get("b")?.record)).toEqual([]);
+  });
+
+  test("a loaded undirected record's own edge to a directed node is kept", () => {
+    const loaded = loadedOf(node("a", true), node("b", false, [["a", 2]]));
+    const e = setDirected(setDirected(noEdits, loaded, "a", false), loaded, "a", true);
+    expect(edgesTo(rec(e, loaded, "b"))).toEqual([["a", 2]]);
+  });
+
+  test("directed → undirected adds mirrors to pending undirected targets", () => {
+    const loaded = loadedOf(node("a", true, [["b", 3]]), node("b", false), node("c", false, [["z", 1]]));
+    let e = setMetadata(noEdits, loaded, "b", { k: "1" });
+    e = setDirected(e, loaded, "a", false);
+    expect(e.pending.get("a")?.record.directed).toBe(false);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 3]]);
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 3]]);
+    expect(e.pending.has("c")).toBe(false);
+    expect(editView(e, loaded).edges.filter((x) => x.id === u("a", "b"))).toHaveLength(1);
+  });
+
+  test("directed → undirected keeps an undirected end's edge to it by listing it back", () => {
+    const loaded = loadedOf(node("a", true), node("b", false, [["a", 4]]));
+    const e = setDirected(noEdits, loaded, "a", false);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 4]]);
+    expect(editView(e, loaded).edges).toEqual([expect.objectContaining({ id: u("a", "b"), weight: 4, directed: false })]);
+  });
+
+  test("only the switched record becomes pending when the other end is loaded", () => {
+    const loaded = loadedOf(node("a", true, [["b", 3]]), node("b", false));
+    const e = setDirected(noEdits, loaded, "a", false);
+    expect([...e.pending.keys()]).toEqual(["a"]);
+    expect(e.base.get("a")).toBe(loaded.get("a"));
+    expect(editView(e, loaded).edges).toEqual([expect.objectContaining({ id: u("a", "b"), weight: 3, directed: false })]);
+  });
+
+  test("setDirected on a new node keeps it new", () => {
+    const loaded = loadedOf(node("b", false));
+    let e = addNode(noEdits, loaded, "n", true, {});
+    e = addEdge(e, loaded, "n", "b", 2);
+    e = setDirected(e, loaded, "n", false);
+    expect(e.pending.get("n")).toMatchObject({ kind: "new", record: { directed: false } });
+    expect(edgesTo(e.pending.get("n")?.record)).toEqual([["b", 2]]);
+    expect(e.base.has("n")).toBe(false);
+  });
+
+  test("the same direction changes nothing; a missing record throws", () => {
+    const loaded = loadedOf(node("a", true));
+    expect(setDirected(noEdits, loaded, "a", true)).toBe(noEdits);
+    expect(() => setDirected(noEdits, loaded, "z", true)).toThrow(new Error("Record z not found"));
+    expect(() => setDirected(deleteNode(noEdits, loaded, "a"), loaded, "a", false)).toThrow(new Error("Record a not found"));
+  });
+});
+
+test("weightProblems names each edge outside the schema range", () => {
+  const r = node("a", true, [["b", 9], ["c", 3], ["d", 0]]);
+  expect(weightProblems(r, { minWeight: 1, maxWeight: 5 })).toEqual([
+    'edge to "b": weight 9 is outside the schema range',
+    'edge to "d": weight 0 is outside the schema range',
+  ]);
+  expect(weightProblems(r, undefined)).toEqual([]);
 });
