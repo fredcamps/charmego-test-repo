@@ -8,18 +8,29 @@ import { apiError, FakeEventSource, installFakeBackend, type FakeBackend } from 
 import { StorePage } from "./StorePage";
 
 vi.mock("cytoscape", () => {
-  const coll = () => Object.assign([], { filter: () => coll(), layout: () => ({ run: () => {} }), removeClass: () => {} });
+  const coll = () => Object.assign([], { removeClass: () => {} });
   const make = () => ({
     batch: (fn: () => void) => fn(),
     nodes: coll,
     edges: coll,
     elements: coll,
-    getElementById: () => ({ empty: () => true, data: () => {}, remove: () => {}, addClass: () => {}, removeClass: () => {}, id: () => "" }),
+    getElementById: () => ({
+      empty: () => true,
+      data: () => {},
+      remove: () => {},
+      addClass: () => {},
+      removeClass: () => {},
+      id: () => "",
+      position: () => ({ x: 0, y: 0 }),
+      boundingBox: () => ({ x1: 0, x2: 30, y1: 0, y2: 30, w: 30, h: 30 }),
+    }),
     add: () => {},
+    layout: () => ({ run: () => {} }),
+    fit: () => {},
     on: () => {},
     destroy: () => {},
   });
-  return { default: make };
+  return { default: Object.assign(make, { use: () => {} }) };
 });
 
 let fake: FakeBackend;

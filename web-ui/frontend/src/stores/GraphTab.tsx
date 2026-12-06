@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText, rpc } from "../api/rpc";
 import { type Change, QueryService, type Record as Rec } from "../gen/charmego/v1/charmego_pb";
 import { applyChanges, buildGraph } from "../lib/graph";
+import { FULL_LAYOUT_MAX } from "../lib/graphLayout";
 import { useLiveEvents } from "../live/live";
 import { GraphView } from "./GraphView";
 
@@ -21,6 +22,9 @@ export function GraphTab({ database, store }: { database: string; store: string 
   const [matches, setMatches] = useState<string[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [flash, setFlash] = useState<string[]>([]);
+  const [relayout, setRelayout] = useState(0);
+  const [confirmRelayout, setConfirmRelayout] = useState(false);
+  const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
   const liveRef = useRef(live);
   liveRef.current = live;
   const seq = useRef(0);
@@ -127,6 +131,14 @@ export function GraphTab({ database, store }: { database: string; store: string 
   const highlight = useMemo(() => ({ nodes: matches, edges: [] as string[] }), [matches]);
   const sel = selected === null ? undefined : records.get(selected);
   const canMore = next !== "" && records.size < MAX_NODES;
+  const nodeCount = graph.nodes.length;
+
+  const runRelayout = () => {
+    setConfirmRelayout(false);
+    setRelayout((n) => n + 1);
+  };
+  // Above the cap a force layout can take a while, so it is confirmed first.
+  const askRelayout = () => (nodeCount > FULL_LAYOUT_MAX ? setConfirmRelayout(true) : runRelayout());
 
   return (
     <div className="graph">
@@ -143,14 +155,41 @@ export function GraphTab({ database, store }: { database: string; store: string 
         <label>
           <input type="checkbox" checked={live} onChange={(e) => setLive(e.target.checked)} /> Live
         </label>
+        <button onClick={askRelayout} disabled={nodeCount === 0}>
+          Re-layout
+        </button>
         <span className="spacer" />
         <label>
           Search text <input value={query} onChange={(e) => setQuery(e.target.value)} />
         </label>
         <button onClick={() => void search()}>Search</button>
       </div>
+      {confirmRelayout && (
+        <div className="confirm">
+          <span>Re-layout {nodeCount} nodes? This may take a while.</span>
+          <button type="button" onClick={runRelayout}>
+            Confirm re-layout
+          </button>
+          <button type="button" onClick={() => setConfirmRelayout(false)}>
+            Back
+          </button>
+        </div>
+      )}
       {matches.length > 0 && <p className="muted">{matches.length} matches highlighted</p>}
-      <GraphView nodes={graph.nodes} edges={graph.edges} highlight={highlight} flash={flash} onSelect={setSelected} />
+      {layoutNotice !== null && (
+        <p className="muted" role="status">
+          {layoutNotice}
+        </p>
+      )}
+      <GraphView
+        nodes={graph.nodes}
+        edges={graph.edges}
+        highlight={highlight}
+        flash={flash}
+        relayout={relayout}
+        onLayoutNotice={setLayoutNotice}
+        onSelect={setSelected}
+      />
       {selected !== null && (
         <aside aria-label="Selected node">
           <h2>Node {selected}</h2>

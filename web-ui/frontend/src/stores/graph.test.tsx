@@ -29,6 +29,7 @@ vi.mock("cytoscape", () => {
       tap: undefined as ((ev: { target: { id: () => string } }) => void) | undefined,
       destroyed: false,
     };
+    const pos = new Map<string, { x: number; y: number }>();
     const el = (id: string) => ({
       id: () => id,
       empty: () => !st.nodes.has(id) && !st.edges.has(id),
@@ -45,14 +46,20 @@ vi.mock("cytoscape", () => {
         st.classes.get(id)!.add(c);
       },
       removeClass: (c: string) => st.classes.get(id)?.delete(c),
+      position: (p?: { x: number; y: number }) => {
+        if (p) pos.set(id, p);
+        return pos.get(id) ?? { x: 0, y: 0 };
+      },
+      boundingBox: () => {
+        const { x, y } = pos.get(id) ?? { x: 0, y: 0 };
+        return { x1: x - 15, x2: x + 15, y1: y - 15, y2: y + 15, w: 30, h: 30 };
+      },
     });
     const coll = (ids: string[]) =>
       Object.assign(
         ids.map(el),
         {
-          filter: (fn: (e: ReturnType<typeof el>) => boolean) => coll(ids.filter((i) => fn(el(i)))),
-          layout: () => ({ run: () => st.layouts.push(ids) }),
-          removeClass: (c: string) => ids.forEach((i) => st.classes.get(i)?.delete(c)),
+          removeClass: (cs: string) => ids.forEach((i) => cs.split(" ").forEach((c) => st.classes.get(i)?.delete(c))),
         },
       );
     const cy = {
@@ -62,6 +69,8 @@ vi.mock("cytoscape", () => {
       elements: () => coll([...st.nodes.keys(), ...st.edges.keys()]),
       getElementById: el,
       add: (d: Def) => (d.group === "nodes" ? st.nodes : st.edges).set(d.data.id as string, d.data),
+      layout: () => ({ run: () => st.layouts.push([...st.nodes.keys()]) }),
+      fit: () => undefined,
       on: (_e: string, _s: string, fn: typeof st.tap) => {
         st.tap = fn;
       },
@@ -72,7 +81,7 @@ vi.mock("cytoscape", () => {
     cyState.instances.push(st);
     return cy;
   };
-  return { default: make };
+  return { default: Object.assign(make, { use: () => undefined }) };
 });
 
 let fake: FakeBackend;
@@ -123,12 +132,13 @@ test("loads 500 first, shows N of M, adds nodes and placeholders to cytoscape", 
   expect(await screen.findByText("2 of 3 nodes")).toBeInTheDocument();
   expect(calls("QueryService/List")[0].body).toMatchObject({ pageSize: 500 });
   await waitFor(() => expect([...cy().nodes.keys()].sort()).toEqual(["a", "b", "z"]));
-  expect(cy().nodes.get("z")).toMatchObject({ placeholder: true });
+  expect(cy().classes.get("z")?.has("placeholder")).toBe(true);
+  expect(cy().classes.get("a")?.has("placeholder") ?? false).toBe(false);
   expect(cy().edges.size).toBe(2);
   expect(cy().layouts[0].sort()).toEqual(["a", "b", "z"]);
 });
 
-test("Load more requests the next 1000 and lays out only the added nodes", async () => {
+test("Load more requests the next 1000 and places the added nodes without a layout", async () => {
   const user = await renderGraph({
     "QueryService/List": (b) =>
       (b as { pageToken?: string }).pageToken ? { records: [rec("c")], nextPageToken: "" } : { records: [rec("a"), rec("b")], nextPageToken: "t2" },
@@ -139,8 +149,8 @@ test("Load more requests the next 1000 and lays out only the added nodes", async
   await screen.findByText("3 of 3 nodes");
   expect(calls("QueryService/List")[1].body).toMatchObject({ pageSize: 1000, pageToken: "t2" });
   expect(screen.getByRole("button", { name: "Load more" })).toBeDisabled();
-  await waitFor(() => expect(cy().layouts).toHaveLength(2));
-  expect(cy().layouts[1]).toEqual(["c"]);
+  await waitFor(() => expect(cy().nodes.has("c")).toBe(true));
+  expect(cy().layouts).toHaveLength(1);
 });
 
 test("a live insert linked to a loaded node is added and flashed; an unrelated one is ignored", async () => {
@@ -155,7 +165,7 @@ test("a live insert linked to a loaded node is added and flashed; an unrelated o
   act(() => FakeEventSource.instances[0].emit("change", change("CHANGE_KIND_INSERT", rec("x", ["y"]))));
   act(() => FakeEventSource.instances[0].emit("change", change("CHANGE_KIND_DELETE", undefined, "a")));
   // a is still referenced by n, so it stays as a placeholder
-  await waitFor(() => expect(cy().nodes.get("a")).toMatchObject({ placeholder: true }));
+  await waitFor(() => expect(cy().classes.get("a")?.has("placeholder")).toBe(true));
   expect(cy().nodes.has("x")).toBe(false);
 });
 
@@ -197,4 +207,39 @@ test("the live toggle stops applying changes", async () => {
   act(() => FakeEventSource.instances[0].emit("change", change("CHANGE_KIND_INSERT", rec("n", ["a"]))));
   await new Promise((r) => setTimeout(r, 50));
   expect(cy().nodes.has("n")).toBe(false);
+});
+
+test("Re-layout runs at once up to 1000 nodes", async () => {
+  const user = await renderGraph({
+    "QueryService/List": () => ({ records: [rec("a", ["b"]), rec("b")], nextPageToken: "" }),
+    "QueryService/Count": () => ({ count: "2" }),
+  });
+  await screen.findByText("2 of 2 nodes");
+  await waitFor(() => expect(cy().layouts).toHaveLength(1));
+  await user.click(screen.getByRole("button", { name: "Re-layout" }));
+  expect(screen.queryByText(/This may take a while/)).not.toBeInTheDocument();
+  await waitFor(() => expect(cy().layouts).toHaveLength(2));
+  expect(cy().layouts[1].sort()).toEqual(["a", "b"]);
+  await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
+});
+
+test("above 1000 nodes: grid notice on load, and Re-layout asks first", async () => {
+  const many = Array.from({ length: 1001 }, (_, i) => rec(`n${i}`));
+  const user = await renderGraph({
+    "QueryService/List": () => ({ records: many, nextPageToken: "" }),
+    "QueryService/Count": () => ({ count: "1001" }),
+  });
+  await screen.findByText("1001 of 1001 nodes");
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Large graph: arranged in a grid. Use Re-layout for a force layout (may take a while).",
+  );
+  await user.click(screen.getByRole("button", { name: "Re-layout" }));
+  expect(screen.getByText("Re-layout 1001 nodes? This may take a while.")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.queryByText("Re-layout 1001 nodes? This may take a while.")).not.toBeInTheDocument();
+  expect(cy().layouts).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "Re-layout" }));
+  await user.click(screen.getByRole("button", { name: "Confirm re-layout" }));
+  await waitFor(() => expect(cy().layouts).toHaveLength(2));
+  await waitFor(() => expect(screen.queryByRole("status")).not.toBeInTheDocument());
 });
