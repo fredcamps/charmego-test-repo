@@ -125,3 +125,31 @@ test("applyChanges unknown delete is a no-op", () => {
   expect(r.records).toEqual(before);
   expect(r.touched).toEqual([]);
 });
+
+test("applyChanges skips new nodes once the cap is reached, but still updates loaded ones", () => {
+  const before = mapOf(node("a", false), node("b", false));
+  const upd = create(RecordSchema, { id: "a", metadata: { name: "New" } });
+  const r = applyChanges(
+    before,
+    [change(ChangeKind.INSERT, node("n", false, [["a", 1]])), change(ChangeKind.UPDATE, upd)],
+    2,
+  );
+  expect([...r.records.keys()]).toEqual(["a", "b"]);
+  expect(r.records.get("a")).toBe(upd);
+  expect(r.touched).toEqual(["a"]);
+});
+
+test("applyChanges links a later insert to an earlier one in the same batch", () => {
+  const r = applyChanges(
+    mapOf(node("a", false)),
+    [change(ChangeKind.INSERT, node("n", false, [["a", 1]])), change(ChangeKind.INSERT, node("m", false, [["n", 1]]))],
+    10,
+  );
+  expect([...r.records.keys()]).toEqual(["a", "n", "m"]);
+  const inc = applyChanges(
+    mapOf(node("a", false)),
+    [change(ChangeKind.INSERT, node("z", false)), change(ChangeKind.INSERT, node("n", false, [["z", 1]]))],
+    10,
+  );
+  expect([...inc.records.keys()]).toEqual(["a"]);
+});

@@ -24,6 +24,9 @@ export function GraphTab({ database, store }: { database: string; store: string 
   const liveRef = useRef(live);
   liveRef.current = live;
   const seq = useRef(0);
+  // The latest records, so live changes are applied outside a state updater.
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
 
   const loadFirst = useCallback(async () => {
     const mine = ++seq.current;
@@ -113,11 +116,10 @@ export function GraphTab({ database, store }: { database: string; store: string 
     }
     if (ready) void loadFirst();
     else if (changes.length > 0 && liveRef.current) {
-      setRecords((m) => {
-        const r = applyChanges(m, changes);
-        if (r.touched.length > 0) setFlash(r.touched);
-        return r.records;
-      });
+      const r = applyChanges(recordsRef.current, changes, MAX_NODES);
+      recordsRef.current = r.records;
+      setRecords(r.records);
+      if (r.touched.length > 0) setFlash(r.touched);
     }
   });
 

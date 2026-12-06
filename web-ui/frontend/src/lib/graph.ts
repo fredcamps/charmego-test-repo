@@ -96,9 +96,13 @@ export function buildGraph(records: Rec[]): { nodes: GraphNode[]; edges: GraphEd
 export function applyChanges(
   records: Map<string, Rec>,
   changes: Change[],
+  max = Infinity,
 ): { records: Map<string, Rec>; touched: string[] } {
   const next = new Map(records);
   const touched: string[] = [];
+  // Every edge target of the kept records, so "does a kept record point at this one" is a lookup.
+  const targets = new Set<string>();
+  for (const r of next.values()) for (const e of r.edges) targets.add(e.to);
   for (const c of changes) {
     if (c.kind === ChangeKind.DELETE) {
       next.delete(c.id);
@@ -106,18 +110,13 @@ export function applyChanges(
     }
     const rec = c.record;
     if (!rec) continue;
-    let linked = next.has(rec.id);
-    if (!linked) linked = rec.edges.some((e) => next.has(e.to));
-    if (!linked) {
-      for (const r of next.values()) {
-        if (r.edges.some((e) => e.to === rec.id)) {
-          linked = true;
-          break;
-        }
-      }
+    const loaded = next.has(rec.id);
+    if (!loaded) {
+      if (next.size >= max) continue;
+      if (!targets.has(rec.id) && !rec.edges.some((e) => next.has(e.to))) continue;
     }
-    if (!linked) continue;
     next.set(rec.id, rec);
+    for (const e of rec.edges) targets.add(e.to);
     if (!touched.includes(rec.id)) touched.push(rec.id);
   }
   return { records: next, touched };
