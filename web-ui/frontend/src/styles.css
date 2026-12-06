@@ -1,12 +1,15 @@
 :root {
-  --bg: #f6f7f9;
+  --bg: #f9fafb;
   --panel: #ffffff;
   --border: #d9dde3;
-  --text: #1d2330;
-  --muted: #6b7280;
-  --accent: #2563eb;
-  --ok: #15803d;
-  --down: #b91c1c;
+  --text: #202224;
+  --muted: #5b6470;
+  --accent: #00add8;
+  --accent-dark: #007d9c;
+  --accent-light: #5dc9e2;
+  --ok: #00a29c;
+  --down: #ce3262;
+  --warn: #fddd00;
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 14px;
   color: var(--text);
@@ -33,7 +36,16 @@ button {
 button[type="submit"] {
   background: var(--accent);
   border-color: var(--accent);
-  color: #fff;
+  color: var(--text);
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible {
+  outline: 3px solid var(--accent-light);
+  outline-offset: 1px;
 }
 
 button:disabled {
@@ -51,7 +63,7 @@ textarea {
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-dark);
   text-decoration: none;
 }
 
@@ -64,8 +76,9 @@ a {
 }
 
 .notice {
-  background: #fef3c7;
-  border: 1px solid #f59e0b;
+  background: var(--warn);
+  color: var(--text);
+  border: 1px solid var(--text);
   border-radius: 4px;
   padding: 6px 8px;
 }
@@ -90,6 +103,13 @@ a {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.card h1,
+.content h1,
+.content h2,
+.content h3 {
+  color: var(--accent-dark);
 }
 
 .card h1 {
@@ -120,8 +140,9 @@ a {
   align-items: center;
   gap: 12px;
   padding: 0 16px;
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
+  background: var(--accent-dark);
+  color: #fff;
+  border-bottom: 4px solid var(--accent);
 }
 
 .brand {
@@ -137,11 +158,12 @@ a {
   padding: 2px 8px;
   border-radius: 10px;
   color: #fff;
-  background: var(--muted);
+  background: var(--text);
 }
 
 .badge.ok {
   background: var(--ok);
+  color: var(--text);
 }
 
 .badge.down {
@@ -161,6 +183,7 @@ a {
 
 .sidebar a.active {
   font-weight: 600;
+  color: var(--accent-dark);
 }
 
 .sidebar h2 {
@@ -177,7 +200,8 @@ a {
 }
 
 .banner {
-  background: #fee2e2;
+  background: var(--down);
+  color: #fff;
   border: 1px solid var(--down);
   border-radius: 4px;
   padding: 6px 8px;
@@ -254,7 +278,8 @@ a {
   margin: 0.5rem 0 1rem;
 }
 .tab-links [aria-current="page"] {
-  font-weight: 600;
+  font-weight: 700;
+  color: var(--accent-dark);
 }
 .search.with-panel {
   display: grid;
