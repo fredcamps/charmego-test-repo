@@ -6,11 +6,13 @@ import {
   DataService,
   QueryService,
   type Record as Rec,
+  FieldType,
   type StoreInfo,
 } from "../gen/charmego/v1/charmego_pb";
 import { applyToPage, type Page } from "../lib/liveList";
-import { buildRecord, compareIds, isVectorEngine, type RecordDraft } from "../lib/record";
+import { buildRecord, compareIds, draftWithSchema, isVectorEngine, schemaProblems, type RecordDraft } from "../lib/record";
 import { useLiveEvents } from "../live/live";
+import { RecordPanel } from "./RecordPanel";
 
 const PAGE_SIZE = 50;
 
@@ -37,6 +39,7 @@ type Open = { id: string; deleted: boolean };
 export function RecordsTab({ database, store, info }: { database: string; store: string; info: StoreInfo }) {
   const ref = useMemo(() => ({ database, store }), [database, store]);
   const vector = isVectorEngine(info.engine);
+  const label = vector ? "New record" : "New node";
   const cmp = useMemo(() => compareIds(info.engine), [info.engine]);
 
   const [tokens, setTokens] = useState<string[]>([""]); // tokens[i] fetches page i
@@ -72,7 +75,11 @@ export function RecordsTab({ database, store, info }: { database: string; store:
   }, [load]);
 
   // Open record
+  const [panel, setPanel] = useState(false);
   const [open, setOpen] = useState<Open | null>(null);
+  const [rowConfirm, setRowConfirm] = useState<string | null>(null);
+  const schemaRef = useRef(info.schema);
+  schemaRef.current = info.schema;
   const [draft, setDraft] = useState<RecordDraft>(emptyDraft);
   const [getId, setGetId] = useState("");
   const [formErrors, setFormErrors] = useState<string[]>([]);
@@ -88,8 +95,9 @@ export function RecordsTab({ database, store, info }: { database: string; store:
       try {
         const res = await rpc(QueryService.method.get, { store: ref, id });
         if (!res.record) throw new Error("record not found");
+        setPanel(true);
         setOpen({ id, deleted: false });
-        setDraft(draftOf(res.record));
+        setDraft(draftWithSchema(draftOf(res.record), schemaRef.current));
         setFormErrors([]);
         setError(null);
       } catch (err) {
@@ -98,6 +106,20 @@ export function RecordsTab({ database, store, info }: { database: string; store:
     },
     [ref],
   );
+
+  // A schema change keeps what the user typed and only adds rows for newly required keys.
+  useEffect(() => {
+    setDraft((d) => draftWithSchema(d, info.schema));
+  }, [info.schema]);
+
+  const openNew = () => {
+    setPanel(true);
+    setOpen(null);
+    setDraft(draftWithSchema(emptyDraft, info.schema));
+    setFormErrors([]);
+    setStatus(null);
+    setConfirming(false);
+  };
 
   useLiveEvents((batch) => {
     const changes: Change[] = [];
@@ -132,9 +154,17 @@ export function RecordsTab({ database, store, info }: { database: string; store:
   };
 
   const save = async (kind: "insert" | "upsert" | "update") => {
-    const built = buildRecord(draft, info.engine, info.vectorDimension);
-    setFormErrors(built.errors);
-    if (!built.record) return;
+    // An empty choice on an optional enum or bool field means "not set": leave the key out.
+    const fields = info.schema?.fields ?? {};
+    const unset = (m: { key: string; value: string }) => {
+      const f = fields[m.key.trim()];
+      return m.value === "" && f !== undefined && !f.required && (f.type === FieldType.ENUM || f.type === FieldType.BOOL);
+    };
+    const toSend = { ...draft, metadata: draft.metadata.filter((m) => !unset(m)) };
+    const built = buildRecord(toSend, info.engine, info.vectorDimension);
+    const problems = schemaProblems(toSend, info.schema);
+    setFormErrors([...built.errors, ...problems]);
+    if (!built.record || problems.length > 0) return;
     try {
       await rpc(DataService.method[kind], { store: ref, record: built.record });
       setStatus(`${kind[0].toUpperCase()}${kind.slice(1)} done`);
@@ -157,13 +187,20 @@ export function RecordsTab({ database, store, info }: { database: string; store:
     }
   };
 
-  const setMeta = (i: number, p: Partial<{ key: string; value: string }>) =>
-    setDraft((d) => ({ ...d, metadata: d.metadata.map((m, j) => (j === i ? { ...m, ...p } : m)) }));
-  const setEdge = (i: number, p: Partial<{ to: string; weight: string }>) =>
-    setDraft((d) => ({ ...d, edges: d.edges.map((e, j) => (j === i ? { ...e, ...p } : e)) }));
+  const removeRow = async (id: string) => {
+    try {
+      await rpc(DataService.method.delete, { store: ref, id });
+      setRowConfirm(null);
+      if (openRef.current?.id === id) setOpen({ id, deleted: true });
+      void load(tokenRef.current);
+    } catch (err) {
+      setError(errorText(err));
+    }
+  };
 
   return (
-    <div className="records">
+    <div className={panel ? "records with-panel" : "records"}>
+      <div className="records-main">
       {error && (
         <p className="error" role="alert">
           {error}
@@ -182,6 +219,7 @@ export function RecordsTab({ database, store, info }: { database: string; store:
         <button onClick={goNext} disabled={page.isLast}>
           Next
         </button>
+        <button onClick={openNew}>{label}</button>
         <span className="spacer" />
         <label>
           Record ID to get <input value={getId} onChange={(e) => setGetId(e.target.value)} />
@@ -197,6 +235,7 @@ export function RecordsTab({ database, store, info }: { database: string; store:
             <th>Metadata</th>
             <th>Directed</th>
             <th>{vector ? "Dimension" : "Edges"}</th>
+            <th>Actions</th>
           </tr>
         </thead>
         <tbody>
@@ -210,98 +249,45 @@ export function RecordsTab({ database, store, info }: { database: string; store:
               <td>{summary(r)}</td>
               <td>{r.directed ? "yes" : "no"}</td>
               <td>{vector ? r.vector.length : r.edges.length}</td>
+              <td>
+                <button onClick={() => void openRecord(r.id)}>Edit</button>{" "}
+                {rowConfirm === r.id ? (
+                  <>
+                    <button onClick={() => void removeRow(r.id)}>Confirm delete</button>{" "}
+                    <button onClick={() => setRowConfirm(null)}>Back</button>
+                  </>
+                ) : (
+                  <button onClick={() => setRowConfirm(r.id)}>Delete</button>
+                )}
+              </td>
             </tr>
           ))}
         </tbody>
       </table>
       {page.records.length === 0 && <p className="muted">No records on this page</p>}
-
-      <section aria-label={open ? "Open record" : "New record"}>
-        <h2>{open ? `Record ${open.id}` : "New record"}</h2>
-        {open?.deleted && <p className="error">deleted</p>}
-        <label>
-          ID <input value={draft.id} onChange={(e) => setDraft({ ...draft, id: e.target.value })} />
-        </label>
-        {vector ? (
-          <label>
-            Vector <input value={draft.vector} onChange={(e) => setDraft({ ...draft, vector: e.target.value })} />
-          </label>
-        ) : (
-          <label>
-            <input
-              type="checkbox"
-              checked={draft.directed}
-              onChange={(e) => setDraft({ ...draft, directed: e.target.checked })}
-            />{" "}
-            Directed
-          </label>
-        )}
-        <h3>Metadata</h3>
-        {draft.metadata.map((m, i) => (
-          <div key={i}>
-            <input aria-label={`Metadata key ${i + 1}`} value={m.key} onChange={(e) => setMeta(i, { key: e.target.value })} />
-            <input
-              aria-label={`Metadata value ${i + 1}`}
-              value={m.value}
-              onChange={(e) => setMeta(i, { value: e.target.value })}
-            />
-            <button onClick={() => setDraft((d) => ({ ...d, metadata: d.metadata.filter((_, j) => j !== i) }))}>
-              Remove
-            </button>
-          </div>
-        ))}
-        <button onClick={() => setDraft((d) => ({ ...d, metadata: [...d.metadata, { key: "", value: "" }] }))}>
-          Add metadata
-        </button>
-        {!vector && (
-          <>
-            <h3>Edges</h3>
-            {draft.edges.map((e, i) => (
-              <div key={i}>
-                <input aria-label={`Edge target ${i + 1}`} value={e.to} onChange={(ev) => setEdge(i, { to: ev.target.value })} />
-                <input
-                  aria-label={`Edge weight ${i + 1}`}
-                  value={e.weight}
-                  onChange={(ev) => setEdge(i, { weight: ev.target.value })}
-                />
-                <button onClick={() => setDraft((d) => ({ ...d, edges: d.edges.filter((_, j) => j !== i) }))}>Remove</button>
-              </div>
-            ))}
-            <button onClick={() => setDraft((d) => ({ ...d, edges: [...d.edges, { to: "", weight: "1" }] }))}>Add edge</button>
-          </>
-        )}
-        {formErrors.length > 0 && (
-          <ul className="error" role="alert">
-            {formErrors.map((m) => (
-              <li key={m}>{m}</li>
-            ))}
-          </ul>
-        )}
-        {status && <p className="muted">{status}</p>}
-        <div className="toolbar">
-          <button onClick={() => void save("insert")}>Insert</button>
-          <button onClick={() => void save("upsert")}>Upsert</button>
-          <button onClick={() => void save("update")}>Update</button>
-          {open && !open.deleted && !confirming && <button onClick={() => setConfirming(true)}>Delete</button>}
-          {confirming && (
-            <>
-              <button onClick={() => void remove()}>Confirm delete</button>
-              <button onClick={() => setConfirming(false)}>Cancel</button>
-            </>
-          )}
-          {open && (
-            <button
-              onClick={() => {
-                setOpen(null);
-                setDraft(emptyDraft);
-                setConfirming(false);
-              }}
-            >
-              New record
-            </button>
-          )}
-        </div>
-      </section>
+      </div>
+      {panel && (
+        <RecordPanel
+          open={open}
+          label={label}
+          draft={draft}
+          setDraft={setDraft}
+          vector={vector}
+          schema={info.schema}
+          errors={formErrors}
+          status={status}
+          confirming={confirming}
+          setConfirming={setConfirming}
+          onSave={() => void save(open ? "update" : "insert")}
+          onUpsert={() => void save("upsert")}
+          onDelete={() => void remove()}
+          onClose={() => {
+            setPanel(false);
+            setOpen(null);
+            setConfirming(false);
+          }}
+        />
+      )}
     </div>
   );
 }

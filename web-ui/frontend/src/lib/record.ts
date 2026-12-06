@@ -1,5 +1,5 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { Engine, type RecordSchema } from "../gen/charmego/v1/charmego_pb";
+import { Engine, FieldType, type RecordSchema, type Schema } from "../gen/charmego/v1/charmego_pb";
 import { parseVector } from "./vector";
 
 export type RecordDraft = {
@@ -92,4 +92,37 @@ export function compareIds(engine: Engine): (a: string, b: string) => number {
       return compareBytes(a, b);
     }
   };
+}
+
+/** Adds an empty metadata row for every required field the draft lacks (field-name order); existing rows and values stay. */
+export function draftWithSchema(d: RecordDraft, s: Schema | undefined): RecordDraft {
+  if (!s) return d;
+  const have = new Set(d.metadata.map((m) => m.key.trim()));
+  const added = Object.keys(s.fields)
+    .sort()
+    .filter((name) => s.fields[name].required && !have.has(name))
+    .map((key) => ({ key, value: "" }));
+  return added.length === 0 ? d : { ...d, metadata: [...d.metadata, ...added] };
+}
+
+/** The schema rules the client mirrors: required keys, enum values, unknown keys. The server judges types. */
+export function schemaProblems(d: RecordDraft, s: Schema | undefined): string[] {
+  if (!s) return [];
+  const problems: string[] = [];
+  const values = new Map<string, string>();
+  for (const m of d.metadata) {
+    const key = m.key.trim();
+    if (key !== "" && !values.has(key)) values.set(key, m.value);
+  }
+  for (const name of Object.keys(s.fields).sort()) {
+    const f = s.fields[name];
+    const v = values.get(name);
+    if (f.required && (v === undefined || v === "")) problems.push(`${name} is required`);
+    else if (f.type === FieldType.ENUM && v !== undefined && v !== "" && !f.values.includes(v))
+      problems.push(`${name} must be one of: ${f.values.join(", ")}`);
+  }
+  if (!s.allowUnknown) {
+    for (const key of values.keys()) if (!(key in s.fields)) problems.push(`${key} is not in the schema`);
+  }
+  return problems;
 }

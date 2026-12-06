@@ -147,14 +147,15 @@ test("the form inserts a vector record and rejects a bad vector", async () => {
     "DataService/Insert": () => undefined,
     "QueryService/Get": () => ({ record: vec(5) }),
   });
+  await user.click(await screen.findByRole("button", { name: "New record" }));
   await user.type(await screen.findByLabelText("ID"), "5");
   await user.type(screen.getByLabelText("Vector"), "1, x");
-  await user.click(screen.getByRole("button", { name: "Insert" }));
+  await user.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByText('not a number: "x" at position 2')).toBeInTheDocument();
   expect(calls("DataService/Insert")).toHaveLength(0);
   await user.clear(screen.getByLabelText("Vector"));
   await user.type(screen.getByLabelText("Vector"), "1, 2");
-  await user.click(screen.getByRole("button", { name: "Insert" }));
+  await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(calls("DataService/Insert")).toHaveLength(1));
   expect(calls("DataService/Insert")[0].body).toMatchObject({
     store: { database: "shop", store: "items" },
@@ -170,10 +171,10 @@ test("delete asks for confirmation", async () => {
     "DataService/Delete": () => undefined,
   });
   await user.click(await screen.findByRole("button", { name: "1" }));
-  await screen.findByRole("region", { name: "Open record" });
-  await user.click(screen.getByRole("button", { name: "Delete" }));
+  const panel = await screen.findByRole("region", { name: "Open record" });
+  await user.click(within(panel).getByRole("button", { name: "Delete" }));
   expect(calls("DataService/Delete")).toHaveLength(0);
-  await user.click(screen.getByRole("button", { name: "Confirm delete" }));
+  await user.click(within(panel).getByRole("button", { name: "Confirm delete" }));
   await waitFor(() => expect(calls("DataService/Delete")).toHaveLength(1));
   expect(calls("DataService/Delete")[0].body).toMatchObject({ id: "1", store: { store: "items" } });
 });
@@ -277,4 +278,127 @@ test("turning Live back on reloads the page", async () => {
   expect(calls("QueryService/List")).toHaveLength(1);
   await user.click(screen.getByLabelText("Live"));
   await screen.findByRole("button", { name: "2" });
+});
+
+const node = (id: string, metadata: Record<string, string> = {}) => ({ id, vector: [], metadata, directed: false, edges: [] });
+const nameSchema = {
+  fields: {
+    name: { type: "FIELD_TYPE_STRING", required: true },
+    color: { type: "FIELD_TYPE_ENUM", values: ["red", "blue"] },
+    ok: { type: "FIELD_TYPE_BOOL" },
+  },
+};
+const graphDescribe = (schema?: unknown) => () => ({
+  store: { name: "items", engine: "ENGINE_GRAPH", schema },
+  recordCount: "1",
+});
+const graphRoutes = (schema?: unknown, extra: Routes_ = {}): Routes_ => ({
+  "DefinitionService/DescribeStore": graphDescribe(schema),
+  "QueryService/List": () => ({ records: [node("a", { name: "A" })], nextPageToken: "" }),
+  "QueryService/Get": () => ({ record: node("a", { name: "A" }) }),
+  "DataService/Insert": () => undefined,
+  "DataService/Update": () => undefined,
+  "DataService/Delete": () => undefined,
+  ...extra,
+});
+
+test("New node opens an empty panel and Save inserts", async () => {
+  const user = await renderStore("records", graphRoutes());
+  expect(screen.queryByRole("region", { name: "New record" })).toBeNull();
+  await user.click(await screen.findByRole("button", { name: "New node" }));
+  const panel = await screen.findByRole("region", { name: "New record" });
+  expect(within(panel).getByLabelText("ID")).toHaveValue("");
+  await user.type(within(panel).getByLabelText("ID"), "n1");
+  await user.click(within(panel).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls("DataService/Insert")).toHaveLength(1));
+  expect(calls("DataService/Insert")[0].body).toMatchObject({ record: { id: "n1" } });
+  expect(calls("DataService/Update")).toHaveLength(0);
+  await user.click(within(await screen.findByRole("region", { name: "Open record" })).getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("region")).toBeNull();
+});
+
+test("row Edit opens the record and Save updates", async () => {
+  const user = await renderStore("records", graphRoutes());
+  const row = (await screen.findByRole("button", { name: "a" })).closest("tr") as HTMLElement;
+  await user.click(within(row).getByRole("button", { name: "Edit" }));
+  const panel = await screen.findByRole("region", { name: "Open record" });
+  expect(calls("QueryService/Get")[0].body).toMatchObject({ id: "a" });
+  await user.clear(within(panel).getByLabelText("Metadata value 1"));
+  await user.type(within(panel).getByLabelText("Metadata value 1"), "B");
+  await user.click(within(panel).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls("DataService/Update")).toHaveLength(1));
+  expect(calls("DataService/Update")[0].body).toMatchObject({ record: { id: "a", metadata: { name: "B" } } });
+  expect(calls("DataService/Insert")).toHaveLength(0);
+});
+
+test("row Delete asks for confirmation, then deletes", async () => {
+  const user = await renderStore("records", graphRoutes());
+  const row = (await screen.findByRole("button", { name: "a" })).closest("tr") as HTMLElement;
+  await user.click(within(row).getByRole("button", { name: "Delete" }));
+  expect(calls("DataService/Delete")).toHaveLength(0);
+  await user.click(within(row).getByRole("button", { name: "Back" }));
+  expect(within(row).getByRole("button", { name: "Delete" })).toBeInTheDocument();
+  await user.click(within(row).getByRole("button", { name: "Delete" }));
+  await user.click(within(row).getByRole("button", { name: "Confirm delete" }));
+  await waitFor(() => expect(calls("DataService/Delete")).toHaveLength(1));
+  expect(calls("DataService/Delete")[0].body).toMatchObject({ id: "a", store: { store: "items" } });
+});
+
+test("enum fields render a select of allowed values; bool fields true/false", async () => {
+  const user = await renderStore("records", graphRoutes(nameSchema));
+  await user.click(await screen.findByRole("button", { name: "New node" }));
+  const panel = await screen.findByRole("region", { name: "New record" });
+  // required name is pre-filled with a fixed key
+  expect(within(panel).getByLabelText("Metadata key 1")).toHaveValue("name");
+  expect(within(panel).getByLabelText("Metadata key 1")).toHaveAttribute("readonly");
+  await user.click(within(panel).getByRole("button", { name: "Add metadata" }));
+  await user.selectOptions(within(panel).getByLabelText("Metadata key 2"), "color");
+  const color = within(panel).getByLabelText("Metadata value 2");
+  expect(color.tagName).toBe("SELECT");
+  expect(within(color).getAllByRole("option").map((o) => o.textContent)).toEqual(["", "red", "blue"]);
+  await user.click(within(panel).getByRole("button", { name: "Add metadata" }));
+  await user.selectOptions(within(panel).getByLabelText("Metadata key 3"), "ok");
+  const ok = within(panel).getByLabelText("Metadata value 3");
+  expect(within(ok).getAllByRole("option").map((o) => o.textContent)).toEqual(["", "true", "false"]);
+});
+
+test("schema problems block the request", async () => {
+  const user = await renderStore("records", graphRoutes(nameSchema));
+  await user.click(await screen.findByRole("button", { name: "New node" }));
+  const panel = await screen.findByRole("region", { name: "New record" });
+  await user.type(within(panel).getByLabelText("ID"), "n1");
+  await user.click(within(panel).getByRole("button", { name: "Save" }));
+  expect(await within(panel).findByText("name is required")).toBeInTheDocument();
+  await user.click(within(panel).getByRole("button", { name: "Upsert" }));
+  expect(calls("DataService/Insert")).toHaveLength(0);
+  expect(calls("DataService/Upsert")).toHaveLength(0);
+  await user.type(within(panel).getByLabelText("Metadata value 1"), "n");
+  await user.click(within(panel).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls("DataService/Insert")).toHaveLength(1));
+});
+
+test("schema change while editing keeps typed values", async () => {
+  let schema: unknown = { fields: { name: { type: "FIELD_TYPE_STRING", required: true } } };
+  const user = await renderStore("records", {
+    ...graphRoutes(),
+    "DefinitionService/DescribeStore": () => graphDescribe(schema)(),
+  });
+  await user.click(await screen.findByRole("button", { name: "New node" }));
+  const panel = await screen.findByRole("region", { name: "New record" });
+  await user.type(within(panel).getByLabelText("ID"), "n1");
+  await user.type(within(panel).getByLabelText("Metadata value 1"), "x");
+  schema = {
+    fields: {
+      name: { type: "FIELD_TYPE_STRING", required: true },
+      price: { type: "FIELD_TYPE_INT", required: true },
+    },
+  };
+  act(() =>
+    FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_STORE_ALTERED", database: "shop", store: "items" }),
+  );
+  await waitFor(() => expect(within(panel).getByLabelText("Metadata key 2")).toHaveValue("price"));
+  expect(screen.getByRole("region", { name: "New record" })).toBe(panel);
+  expect(within(panel).getByLabelText("ID")).toHaveValue("n1");
+  expect(within(panel).getByLabelText("Metadata value 1")).toHaveValue("x");
+  expect(within(panel).getByLabelText("Metadata value 2")).toHaveValue("");
 });

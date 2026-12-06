@@ -1,6 +1,7 @@
+import { create } from "@bufbuild/protobuf";
 import { expect, test } from "vitest";
-import { Engine } from "../gen/charmego/v1/charmego_pb";
-import { buildRecord, compareIds, type RecordDraft } from "./record";
+import { Engine, FieldType, SchemaSchema } from "../gen/charmego/v1/charmego_pb";
+import { buildRecord, compareIds, draftWithSchema, schemaProblems, type RecordDraft } from "./record";
 
 const draft = (p: Partial<RecordDraft> = {}): RecordDraft => ({
   id: "1",
@@ -88,4 +89,40 @@ test("vector IDs are normalized and graph edge targets are trimmed", () => {
   expect(buildRecord(draft({ id: "a", vector: "", edges: [{ to: "  ", weight: "1" }] }), Engine.GRAPH, 0).errors).toEqual([
     "Edge target must not be empty",
   ]);
+});
+
+const schema = (p: Record<string, unknown>) =>
+  create(SchemaSchema, p as Parameters<typeof create<typeof SchemaSchema>>[1]);
+
+test("draftWithSchema adds required keys and keeps typed values", () => {
+  const s = schema({
+    fields: {
+      price: { type: FieldType.INT, required: true },
+      name: { type: FieldType.STRING, required: true },
+      note: { type: FieldType.STRING, required: false },
+    },
+  });
+  const d = draft({ metadata: [{ key: "name", value: "x" }] });
+  expect(draftWithSchema(d, s).metadata).toEqual([
+    { key: "name", value: "x" },
+    { key: "price", value: "" },
+  ]);
+  expect(draftWithSchema(draft(), s).metadata.map((m) => m.key)).toEqual(["name", "price"]);
+  expect(draftWithSchema(d, undefined)).toBe(d);
+});
+
+test("schemaProblems: required, enum, unknown key", () => {
+  const s = schema({
+    fields: {
+      name: { type: FieldType.STRING, required: true },
+      color: { type: FieldType.ENUM, values: ["red", "blue"] },
+    },
+  });
+  const m = (...kv: [string, string][]) => draft({ metadata: kv.map(([key, value]) => ({ key, value })) });
+  expect(schemaProblems(m(["name", "a"], ["color", "red"]), s)).toEqual([]);
+  expect(schemaProblems(m(["color", ""]), s)).toEqual(["name is required"]);
+  expect(schemaProblems(m(["name", "a"], ["color", "green"]), s)).toEqual(["color must be one of: red, blue"]);
+  expect(schemaProblems(m(["name", "a"], ["zzz", "1"]), s)).toEqual(["zzz is not in the schema"]);
+  expect(schemaProblems(m(["name", "a"], ["zzz", "1"]), schema({ ...s, allowUnknown: true }))).toEqual([]);
+  expect(schemaProblems(m(["zzz", "1"]), undefined)).toEqual([]);
 });
