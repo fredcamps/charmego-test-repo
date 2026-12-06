@@ -45,8 +45,9 @@ They also want:
 - **No overlapping nodes.** After any load, "Load more", "Expand", search
   or live update, no two nodes overlap. Nodes you dragged stay where you
   put them, and a "Re-layout" button re-runs the layout for everything.
-- **Store tabs.** The store page's tabs are, in order: Overview, Search,
-  Graph (graph engines only), Records, and Analytics (graph-olap only).
+- **Store tabs.** The store page's tabs are links separated by ` | `, in
+  order: Details, Records, Search, Graph (graph engines only), and
+  Analytics (graph-olap only).
   Search results carry visible Edit and Delete buttons.
 - **Go theme.** The whole UI, not only the graph, uses the Go brand
   palette.
@@ -326,7 +327,7 @@ directory as unknown. For every entry that has `RenamedFrom`:
     summary.
     - "New store" opens today's `StoreCreateForm`.
     - Each store has a drop button, with type-to-confirm, and an "Open"
-      link to the store page. Edit schema lives on the store's Overview.
+      link to the store page. Edit schema lives on the store's Details tab.
   - **Access.** This section is for superusers only. A table shows each
     user's privilege on this database, with a select (read, write,
     admin, or none) that calls `Grant` or `Revoke`.
@@ -497,15 +498,18 @@ directory as unknown. For every entry that has `RenamedFrom`:
 
 #### Store page tabs and Search actions (`StorePage`, `SearchTab`)
 
-- **Tabs** (controller's call for the order and the name "Overview"),
-  shown as a tab bar on `/db/<db>/<store>/<tab>`:
+- **Tabs** (user's choice, 2026-12-06, replacing the earlier "Overview"
+  tab bar): the store page shows its tabs as plain links separated by
+  ` | `, in this order: `Details | Records | Search | Graph`, plus
+  `| Analytics` for graph-olap. The current tab is shown as text (not a
+  link) and marked `aria-current="page"`.
 
   | Tab | Path | Content |
   |---|---|---|
-  | Overview | `/db/<db>/<store>` (no tab; `details` stays an alias) | read-only graph preview (graph engines) above today's Details content, including "Edit schema" |
+  | Details | `details`; also the default when no tab is given | read-only graph preview (graph engines) above today's Details content, including "Edit schema" |
+  | Records | `records` | today's record list with its node panel |
   | Search | `search` | today's Search, plus row actions |
   | Graph | `graph` | the canvas editor; graph engines only |
-  | Records | `records` | today's record list with its node panel |
   | Analytics | `analytics` | unchanged; graph-olap only |
 
 - **Search row actions.** Every result row gets **Edit** and **Delete**
