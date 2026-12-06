@@ -282,3 +282,22 @@ export function editView(
 export function pendingCount(e: Edits): number {
   return e.pending.size;
 }
+
+/** The ID edgesOf gives the edge that `from` lists to `to`. */
+export function edgeIdFor(records: Rec[], from: string, to: string): string {
+  const id = edgesOf(records).find(
+    (x) => (x.source === from && x.target === to) || (!x.directed && x.source === to && x.target === from),
+  )?.id;
+  return id ?? `d\u0000${from}\u0000${to}`;
+}
+
+/** Rewires an edge to `to`; returns the edits and the rewired edge's new ID. Throws when the edge is gone. */
+export function rewire(e: Edits, loaded: Map<string, Rec>, edgeId: string, to: string): { edits: Edits; edgeId: string } {
+  const owner = listingRecord(loaded, e, edgeId);
+  if (!edgesOf(currentRecords(e, loaded)).some((x) => x.id === edgeId)) {
+    const [, a, b] = edgeId.split("\u0000");
+    throw new Error(`Edge ${a} → ${b} not found`);
+  }
+  const edits = retargetEdge(e, loaded, edgeId, to);
+  return { edits, edgeId: edgeIdFor(currentRecords(edits, loaded), owner, to) };
+}

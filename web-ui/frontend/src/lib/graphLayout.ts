@@ -147,3 +147,12 @@ class SpatialHash {
     return false;
   }
 }
+
+const MIN_EDGE_WIDTH = 1;
+const MAX_EDGE_WIDTH = 6;
+
+/** Edge width in px: linear from MIN_EDGE_WIDTH at the lowest weight to MAX_EDGE_WIDTH at the highest. */
+export function edgeWidth(weight: number, min: number, max: number): number {
+  if (!(max > min)) return (MIN_EDGE_WIDTH + MAX_EDGE_WIDTH) / 2;
+  return MIN_EDGE_WIDTH + ((weight - min) / (max - min)) * (MAX_EDGE_WIDTH - MIN_EDGE_WIDTH);
+}

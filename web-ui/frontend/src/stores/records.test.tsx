@@ -407,3 +407,26 @@ test("schema change while editing keeps typed values", async () => {
   expect(within(panel).getByLabelText("Metadata value 1")).toHaveValue("x");
   expect(within(panel).getByLabelText("Metadata value 2")).toHaveValue("");
 });
+
+test("the ID of an open record cannot be edited", async () => {
+  const user = await renderStore("records", {
+    "DefinitionService/DescribeStore": describeStore("ENGINE_HNSW", "1"),
+    "QueryService/List": () => ({ records: [], nextPageToken: "" }),
+    "QueryService/Get": () => ({ record: vec(7) }),
+  });
+  await user.type(await screen.findByLabelText("Record ID to get"), "7");
+  await user.click(screen.getByRole("button", { name: "Get" }));
+  const open = await screen.findByRole("region", { name: "Open record" });
+  const id = within(open).getByLabelText("ID");
+  expect(id).toBeDisabled();
+  expect(id).toHaveValue("7");
+});
+
+test("a new record's ID can be typed", async () => {
+  const user = await renderStore("records", {
+    "DefinitionService/DescribeStore": describeStore("ENGINE_HNSW", "0"),
+    "QueryService/List": () => ({ records: [], nextPageToken: "" }),
+  });
+  await user.click(await screen.findByRole("button", { name: "New record" }));
+  expect(await screen.findByLabelText("ID")).toBeEnabled();
+});

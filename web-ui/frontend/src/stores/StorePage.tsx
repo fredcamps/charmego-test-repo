@@ -5,6 +5,7 @@ import { CatalogKind, DefinitionService, Engine, type DescribeStoreResponse } fr
 import { DeletedNotice } from "../databases/DeletedNotice";
 import { useLiveEvents, useLiveScope } from "../live/live";
 import { useDatabaseFollow } from "../live/useDatabaseFollow";
+import { tabsFor } from "../lib/storeTabs";
 import { DetailsTab } from "./DetailsTab";
 import { RecordsTab } from "./RecordsTab";
 import { SearchTab } from "./SearchTab";
@@ -13,19 +14,6 @@ import { SearchTab } from "./SearchTab";
 const GraphTab = lazy(() => import("./GraphTab").then((m) => ({ default: m.GraphTab })));
 const GraphPreview = lazy(() => import("./GraphPreview").then((m) => ({ default: m.GraphPreview })));
 const AnalyticsTab = lazy(() => import("./AnalyticsTab").then((m) => ({ default: m.AnalyticsTab })));
-
-type Tab = { path: string; label: string };
-
-export function tabsFor(engine: Engine): Tab[] {
-  const tabs: Tab[] = [
-    { path: "details", label: "Details" },
-    { path: "records", label: "Records" },
-    { path: "search", label: "Search" },
-  ];
-  if (engine === Engine.GRAPH || engine === Engine.GRAPH_OLAP) tabs.push({ path: "graph", label: "Graph" });
-  if (engine === Engine.GRAPH_OLAP) tabs.push({ path: "analytics", label: "Analytics" });
-  return tabs;
-}
 
 export function StorePage() {
   const { database = "", store = "", tab = "details" } = useParams();

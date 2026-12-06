@@ -6,6 +6,7 @@ import {
   addNode,
   currentRecords,
   deleteNode,
+  edgeIdFor,
   editView,
   listingRecord,
   markOnServer,
@@ -13,6 +14,7 @@ import {
   pendingCount,
   removeEdge,
   retargetEdge,
+  rewire,
   revert,
   setEdgeWeight,
   setMetadata,
@@ -397,4 +399,20 @@ test("serverMarks is carried through", () => {
   const marks = new Map([["q", "deleted on server" as const]]);
   const e = setMetadata({ ...noEdits, serverMarks: marks }, loadedOf(node("a", true)), "a", {});
   expect(e.serverMarks).toBe(marks);
+});
+
+test("edgeIdFor returns the u id for two undirected nodes and the d id otherwise", () => {
+  const records = [node("a", false, [["b", 1]]), node("b", false), node("c", true, [["a", 1]])];
+  expect(edgeIdFor(records, "a", "b")).toBe(u("a", "b"));
+  expect(edgeIdFor(records, "b", "a")).toBe(u("a", "b"));
+  expect(edgeIdFor(records, "c", "a")).toBe(`d\u0000c\u0000a`);
+  expect(edgeIdFor(records, "a", "z")).toBe(`d\u0000a\u0000z`);
+});
+
+test("rewire retargets the edge and returns its new id; a missing edge throws", () => {
+  const loaded = loadedOf(node("a", true, [["b", 2]]), node("b", true), node("c", true));
+  const r = rewire(noEdits, loaded, `d\u0000a\u0000b`, "c");
+  expect(r.edgeId).toBe(`d\u0000a\u0000c`);
+  expect(edgesTo(currentRecords(r.edits, loaded).find((x) => x.id === "a"))).toEqual([["c", 2]]);
+  expect(() => rewire(noEdits, loaded, `d\u0000a\u0000z`, "c")).toThrow("Edge a → z not found");
 });

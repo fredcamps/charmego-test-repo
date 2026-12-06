@@ -107,7 +107,7 @@ export function RecordPanel(p: Props) {
       <h2>{open ? `Record ${open.id}` : p.label}</h2>
       {open?.deleted && <p className="error">deleted</p>}
       <label>
-        ID <input value={draft.id} onChange={(e) => p.setDraft((d) => ({ ...d, id: e.target.value }))} />
+        ID <input value={draft.id} disabled={open !== null} onChange={(e) => p.setDraft((d) => ({ ...d, id: e.target.value }))} />
       </label>
       {vector ? (
         <label>

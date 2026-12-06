@@ -1,8 +1,8 @@
 // @vitest-environment node
 import cytoscape from "cytoscape";
 import { expect, test } from "vitest";
-import { type Box, placeNew } from "../lib/graphLayout";
-import { firstLayout } from "./GraphView";
+import { type Box, placeNew } from "./graphLayout";
+import { firstLayout } from "./cyLayout";
 
 const LARGE = "Large graph: arranged in a grid. Use Re-layout for a force layout (may take a while).";
 

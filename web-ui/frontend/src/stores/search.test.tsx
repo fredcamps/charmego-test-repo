@@ -231,3 +231,13 @@ test("Delete asks, then deletes and marks the row", async () => {
   expect(within(row).getByRole("button", { name: "Edit" })).toBeDisabled();
   expect(calls("QueryService/Search")).toHaveLength(1);
 });
+
+test("search Edit shows a disabled ID", async () => {
+  const user = await searchTwoHits();
+  const row = screen.getByText("name=milk").closest("tr")!;
+  await user.click(within(row).getByRole("button", { name: "Edit" }));
+  const panel = await screen.findByRole("region", { name: "Open record" });
+  const id = within(panel).getByLabelText("ID");
+  expect(id).toBeDisabled();
+  expect(id).toHaveValue("a");
+});

@@ -6,6 +6,7 @@ import {
   addNode,
   currentRecords,
   deleteNode,
+  edgeIdFor,
   type Edits,
   editView,
   markOnServer,
@@ -13,11 +14,12 @@ import {
   pendingCount,
   removeEdge,
   revert,
+  rewire,
   type ServerMark,
 } from "../lib/graphEdit";
 import { conflicts, fetchRecords, SaveError, saveEdits, type StoreRef } from "../lib/graphSave";
 import { draftOf, schemaProblems } from "../lib/record";
-import { edgeIdFor, rewire, type Selection } from "./GraphInspector";
+import type { Selection } from "./GraphInspector";
 
 export type Mode = "select" | "connect" | "add";
 
