@@ -210,3 +210,26 @@ func TestRPC_upstreamDown(t *testing.T) {
 		t.Fatalf("down = %d %v", resp.StatusCode, body)
 	}
 }
+
+func TestRPC_alterStoreSchemaPassesThrough(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	store := map[string]any{"database": "default", "store": "items"}
+	resp, body := h.do(c, "POST", "/api/v1/rpc/DefinitionService/CreateStore", map[string]any{"store": store, "engine": "ENGINE_GRAPH"})
+	if resp.StatusCode != 200 {
+		t.Fatalf("CreateStore = %d %v", resp.StatusCode, body)
+	}
+	resp, body = h.do(c, "POST", "/api/v1/rpc/DefinitionService/AlterStoreSchema", map[string]any{
+		"store":  store,
+		"schema": map[string]any{"fields": map[string]any{"name": map[string]any{"type": "FIELD_TYPE_STRING", "required": true}}},
+	})
+	if resp.StatusCode != 200 {
+		t.Fatalf("AlterStoreSchema = %d %v", resp.StatusCode, body)
+	}
+	s, _ := body["store"].(map[string]any)
+	sc, _ := s["schema"].(map[string]any)
+	f, _ := sc["fields"].(map[string]any)
+	if f["name"] == nil {
+		t.Fatalf("response = %v, want store.schema.fields.name", body)
+	}
+}
