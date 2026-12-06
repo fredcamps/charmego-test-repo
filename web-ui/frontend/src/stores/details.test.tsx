@@ -91,8 +91,17 @@ test("a schema with a comma in an enum value is not editable here", async () => 
     "DefinitionService/DescribeStore": describeWith({ fields: { s: { type: "FIELD_TYPE_ENUM", values: ["a,b"] } } }),
   });
   await user.click(await screen.findByRole("button", { name: "Edit schema" }));
-  expect(screen.getByText("This schema has enum values the editor cannot keep exactly (commas, empty values or surrounding spaces); change it through the API.")).toBeInTheDocument();
+  expect(screen.getByText("This schema has names or values the editor cannot keep exactly (commas, empty values or surrounding spaces); change it through the API.")).toBeInTheDocument();
   expect(screen.queryByLabelText("Field name 1")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+});
+
+test("a schema with a field name that has surrounding spaces is not editable here", async () => {
+  const user = await renderDetails({
+    "DefinitionService/DescribeStore": describeWith({ fields: { " name": { type: "FIELD_TYPE_STRING" } } }),
+  });
+  await user.click(await screen.findByRole("button", { name: "Edit schema" }));
+  expect(screen.getByText("This schema has names or values the editor cannot keep exactly (commas, empty values or surrounding spaces); change it through the API.")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
 });
 

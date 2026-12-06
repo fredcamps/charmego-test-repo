@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { expect, test } from "vitest";
 import { FieldType, SchemaSchema } from "../gen/charmego/v1/charmego_pb";
-import { buildSchema, describeSchema, draftFromSchema, emptyDraft, hasUneditableEnumValue, type SchemaDraft } from "./schema";
+import { buildSchema, describeSchema, draftFromSchema, emptyDraft, schemaEditable, type SchemaDraft } from "./schema";
 
 const draft = (p: Partial<SchemaDraft>): SchemaDraft => ({ ...emptyDraft, ...p });
 const field = (name: string, type = FieldType.STRING, required = false, values = "") => ({ name, type, required, values });
@@ -107,14 +107,32 @@ test("draftFromSchema round-trips through buildSchema", () => {
   });
 });
 
-test("hasUneditableEnumValue detects values the editor cannot keep exactly", () => {
+test("schemaEditable is false when the editor would not rebuild the schema exactly", () => {
   const mk = (values: string[]) => create(SchemaSchema, { fields: { s: { type: FieldType.ENUM, values } } });
-  expect(hasUneditableEnumValue(mk(["a,b"]))).toBe(true);
-  expect(hasUneditableEnumValue(mk(["open now"]))).toBe(false);
-  expect(hasUneditableEnumValue(mk([""]))).toBe(true);
-  expect(hasUneditableEnumValue(mk([" open"]))).toBe(true);
-  expect(hasUneditableEnumValue(mk(["open "]))).toBe(true);
-  expect(hasUneditableEnumValue(undefined)).toBe(false);
+  expect(schemaEditable(mk(["a,b"]))).toBe(false);
+  expect(schemaEditable(mk([""]))).toBe(false);
+  expect(schemaEditable(mk([" open"]))).toBe(false);
+  expect(schemaEditable(mk(["open "]))).toBe(false);
+  expect(schemaEditable(create(SchemaSchema, { fields: { " name": { type: FieldType.STRING } } }))).toBe(false);
+  expect(schemaEditable(create(SchemaSchema, { fields: { "name ": { type: FieldType.STRING, required: true } } }))).toBe(false);
+  // An edge rule with nothing set is dropped by the editor.
+  expect(schemaEditable(create(SchemaSchema, { fields: { name: { type: FieldType.STRING } }, edges: {} }))).toBe(false);
+});
+
+test("schemaEditable is true for schemas the editor keeps exactly", () => {
+  expect(schemaEditable(undefined)).toBe(true);
+  const s = create(SchemaSchema, {
+    fields: {
+      status: { type: FieldType.ENUM, values: ["open now", "closed"] },
+      name: { type: FieldType.STRING, required: true },
+      "first name": { type: FieldType.STRING },
+    },
+    allowUnknown: true,
+    edges: { minWeight: -1.5, maxWeight: 10, directed: false },
+  });
+  expect(schemaEditable(s)).toBe(true);
+  expect(schemaEditable(create(SchemaSchema, { fields: { n: { type: FieldType.INT } }, edges: { directed: true } }))).toBe(true);
+  expect(schemaEditable(create(SchemaSchema, { allowUnknown: true }))).toBe(true);
 });
 
 test("draftFromSchema of undefined is the empty draft", () => {

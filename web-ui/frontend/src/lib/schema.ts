@@ -1,5 +1,5 @@
-import type { MessageInitShape } from "@bufbuild/protobuf";
-import { FieldType, type Schema, type SchemaSchema } from "../gen/charmego/v1/charmego_pb";
+import { create, equals, type MessageInitShape } from "@bufbuild/protobuf";
+import { FieldType, type Schema, SchemaSchema } from "../gen/charmego/v1/charmego_pb";
 
 export type FieldDraft = { name: string; type: FieldType; required: boolean; values: string };
 
@@ -93,10 +93,17 @@ export function describeSchema(s: Schema | undefined): string[] {
   return lines;
 }
 
-/** True when an enum value has a comma, is empty or has surrounding spaces: the editor's comma-separated values field would rewrite it. */
-export function hasUneditableEnumValue(s: Schema | undefined): boolean {
-  if (!s) return false;
-  return Object.values(s.fields).some((f) => f.type === FieldType.ENUM && f.values.some((v) => v === "" || v !== v.trim() || v.includes(",")));
+/**
+ * True when the editor keeps s exactly: buildSchema(draftFromSchema(s)) builds
+ * s again. Names or enum values with surrounding spaces, commas or empty
+ * values, and rules the editor drops (such as an empty edge rule), fail this.
+ * No schema is editable.
+ */
+export function schemaEditable(s: Schema | undefined): boolean {
+  if (!s) return true;
+  const r = buildSchema(draftFromSchema(s));
+  if (r.errors.length > 0 || r.schema === undefined) return false;
+  return equals(SchemaSchema, create(SchemaSchema, r.schema), s);
 }
 
 /** The inverse of buildSchema: the editor's draft for an existing schema (empty draft when there is none). */
