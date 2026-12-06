@@ -610,3 +610,96 @@ directory as unknown. For every entry that has `RenamedFrom`:
 - **Test fakes:** how tests fake Cytoscape interactions. Prefer driving
   the component through its buttons and the inspector, plus
   `cy.emit` on the headless instance.
+
+## Part 4: Follow-up changes (requested after Part 3)
+
+The user asked for these after using Part 3. Their decisions are marked
+"(user)"; the rest are the controller's calls.
+
+### Sidebar tree
+
+The sidebar becomes one tree, in this order:
+
+```
+Dashboard                → /
+Users                    → /users        (superusers only, as today)
+Databases                → /databases
+  default                → /databases/default
+  shop                   → /databases/shop
+   └ products            → /db/shop/products
+```
+
+- Every entry is a link (`NavLink`, so the current page is marked).
+  Database entries link to `/databases/<name>`; store entries link to
+  `/db/<database>/<store>`.
+- Stores hang under their database with a tree connector drawn in CSS
+  (a left and bottom border), not with literal characters.
+- Loading, error and "No databases" states and the live reload stay as
+  they are.
+
+### Records: the ID is fixed once a record exists
+
+In the record panel (Records tab, and the Search tab's Edit, which reuses
+it), the ID input is disabled for an open (existing) record. It stays
+editable when creating a new record.
+
+### Fast Refresh warning
+
+`GraphInspector.tsx` exports helper functions (`edgeIdFor`, `rewire`)
+next to its component, which breaks Vite Fast Refresh ("edgeIdFor export
+is incompatible"). Move the helpers to `src/lib/graphEdit.ts`; component
+files export only components and types.
+
+### Graph tab: freeze while unsaved (user)
+
+While there are unsaved changes, nothing from the server changes the
+canvas:
+
+- Live changes and `ready` reloads are queued, not applied. Node
+  positions never move on their own.
+- The toolbar shows `1 update from the server is waiting` /
+  `N updates from the server are waiting`.
+- Touched records still get the "changed on server" / "deleted on server"
+  markers, as these don't change the canvas.
+- After Save or Discard, the queue is dropped and the loaded records are
+  re-read once (the same reload as a `ready`), placing any new nodes with
+  `placeNew`.
+- With no unsaved changes, live updates apply as today.
+- The Save pre-check is unchanged and still catches conflicts.
+
+### Graph tab: direct manipulation instead of modes
+
+- The Select / Connect / Add node buttons are removed (user). The toolbar
+  keeps Re-layout, the counter, Save, Discard and Live.
+- **Click blank canvas** → the inline key prompt opens at that point.
+  Enter creates the node there and opens it in the inspector, with the
+  schema's required keys pre-filled (user).
+- **Drag from a node's border (edge handle) and drop on another node** →
+  a new edge from the first to the second node (user), with weight 1 or
+  the schema's `min_weight` when that is above 1. It uses the
+  `cytoscape-edgehandles` extension (user allowed it). Dragging a node's
+  centre still moves it. Dropping on blank canvas or on the source makes
+  no edge.
+- **Direction (user: toggle the source node).** Direction belongs to a
+  node's record, so:
+  - New nodes created on the canvas are directed by default (unless the
+    schema forces undirected), so a drag from a new node makes a directed
+    edge (controller's call, to honour "must create a directed edge"
+    without changing other nodes).
+  - The edge inspector shows `Direction: directed | undirected`. Changing
+    it sets the `directed` flag of the record that lists the edge, and
+    says `Changes every edge of <id>.` It is disabled when the schema
+    fixes `edges.directed`.
+  - The node inspector keeps its directed choice, now for every node, not
+    only new ones.
+  - The pending model keeps the undirected-mirror invariant across the
+    switch: a node that becomes directed loses its mirror entries on other
+    undirected records (pending ends updated, loaded ends adjusted in the
+    view only); a node that becomes undirected gains mirrors on undirected
+    targets the same way.
+- **Click a node or edge** → it opens in the inspector (select).
+- **Click outside the canvas box** → back to plain select: the key prompt
+  and any half-drawn edge are cancelled and the selection is cleared
+  (user). Clicks on the inspector and toolbar don't count as outside.
+- Delete/Backspace still deletes the selection; Esc cancels the key
+  prompt or an edge drag.
