@@ -69,6 +69,12 @@ describe("setMetadata", () => {
 });
 
 describe("addEdge", () => {
+  test("to a target already listed updates its weight", () => {
+    const loaded = loadedOf(node("a", true, [["b", 1]]), node("b", true));
+    const e = addEdge(noEdits, loaded, "a", "b", 4);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 4]]);
+  });
+
   test("changes the source's edges only", () => {
     const a = node("a", true);
     const b = node("b", true);
@@ -130,10 +136,40 @@ test("removeEdge drops it", () => {
   expect(editView(e, loaded).edges.map((x) => x.id)).toEqual([d("a", "c")]);
 });
 
-test("removeEdge on a mirrored undirected pair removes it from the view", () => {
-  const loaded = loadedOf(node("a", false, [["b", 1]]), node("b", false, [["a", 1]]));
-  const e = removeEdge(noEdits, loaded, u("a", "b"));
-  expect(editView(e, loaded).edges).toEqual([]);
+describe("mirrored undirected pair (both loaded, both list each other)", () => {
+  const loaded = loadedOf(node("a", false, [["b", 1]]), node("b", false, [["a", 1]]), node("c", false));
+
+  test("removeEdge: the view has no edge and pending holds only a", () => {
+    const e = removeEdge(noEdits, loaded, u("a", "b"));
+    expect([...e.pending.keys()]).toEqual(["a"]);
+    expect([...e.base.keys()]).toEqual(["a"]);
+    expect(editView(e, loaded).edges).toEqual([]);
+    expect(edgesTo(loaded.get("b"))).toEqual([["a", 1]]);
+  });
+
+  test("setEdgeWeight: the view shows the new weight and pending holds only the listing record", () => {
+    const e = setEdgeWeight(noEdits, loaded, u("a", "b"), 6);
+    expect([...e.pending.keys()]).toEqual([listingRecord(loaded, noEdits, u("a", "b"))]);
+    const v = editView(e, loaded);
+    expect(v.edges).toHaveLength(1);
+    expect(v.edges[0]).toMatchObject({ id: u("a", "b"), weight: 6 });
+    expect(v.status.get(u("a", "b"))).toBe("changed");
+  });
+
+  test("setEdgeWeight: the mirror follows when the other end is first in load order", () => {
+    const rev = loadedOf(node("b", false, [["a", 1]]), node("a", false, [["b", 1]]));
+    const e = setEdgeWeight(noEdits, rev, u("a", "b"), 6);
+    expect(e.pending.size).toBe(1);
+    const v = editView(e, rev);
+    expect(v.edges.map((x) => x.weight)).toEqual([6]);
+    expect(v.status.get(u("a", "b"))).toBe("changed");
+  });
+
+  test("retargetEdge from b to c: the view has a-c and no a-b, pending holds only a", () => {
+    const e = retargetEdge(noEdits, loaded, u("a", "b"), "c");
+    expect([...e.pending.keys()]).toEqual(["a"]);
+    expect(editView(e, loaded).edges.map((x) => x.id)).toEqual([u("a", "c")]);
+  });
 });
 
 describe("deleteNode", () => {

@@ -61,8 +61,11 @@ export function setMetadata(e: Edits, loaded: Map<string, Rec>, id: string, meta
 }
 
 export function addEdge(e: Edits, loaded: Map<string, Rec>, from: string, to: string, weight: number): Edits {
+  // The server keeps one relation per target: an existing edge to `to` gets the new weight.
   return touch(e, loaded, from, (r) => {
-    r.edges.push(create(EdgeSchema, { to, weight }));
+    const existing = r.edges.filter((x) => x.to === to);
+    if (existing.length > 0) for (const x of existing) x.weight = weight;
+    else r.edges.push(create(EdgeSchema, { to, weight }));
   });
 }
 
@@ -102,34 +105,18 @@ export function setEdgeWeight(e: Edits, loaded: Map<string, Rec>, edgeId: string
   });
 }
 
-/**
- * Drops the mirror entry of an undirected edge from its other end, when that end lists it.
- * The server mirrors undirected edges, so a loaded pair usually lists each other; without this
- * the removed edge would still show (from the other end) until Save.
- */
-function dropMirror(e: Edits, loaded: Map<string, Rec>, edgeId: string, owner: string, other: string): Edits {
-  if (!edgeEnds(edgeId).undirected) return e;
-  const o = current(e, loaded, other);
-  if (!lists(o, owner) || e.pending.get(other)?.kind === "deleted") return e;
-  return touch(e, loaded, other, (r) => {
-    r.edges = r.edges.filter((x) => x.to !== owner);
-  });
-}
-
 export function retargetEdge(e: Edits, loaded: Map<string, Rec>, edgeId: string, to: string): Edits {
   const { owner, other } = listing(e, loaded, edgeId);
-  const next = touch(e, loaded, owner, (r) => {
+  return touch(e, loaded, owner, (r) => {
     for (const x of r.edges) if (x.to === other) x.to = to;
   });
-  return dropMirror(next, loaded, edgeId, owner, other);
 }
 
 export function removeEdge(e: Edits, loaded: Map<string, Rec>, edgeId: string): Edits {
   const { owner, other } = listing(e, loaded, edgeId);
-  const next = touch(e, loaded, owner, (r) => {
+  return touch(e, loaded, owner, (r) => {
     r.edges = r.edges.filter((x) => x.to !== other);
   });
-  return dropMirror(next, loaded, edgeId, owner, other);
 }
 
 /** Marks a loaded record deleted; a new record is simply dropped. Edges into it are left as they are. */
@@ -158,12 +145,41 @@ export function revert(e: Edits, id: string): Edits {
   return { ...e, pending, base };
 }
 
-/** Loaded records with pending applied (deleted ones included, for display), then new records. */
+/**
+ * Loaded records with pending applied (deleted ones included, for display), then new records.
+ * The server mirrors undirected edges, so where a pending undirected record changed or removed an
+ * edge to another undirected record, that record's mirror entry is adjusted to match (on a copy;
+ * it is not added to pending). Only edges that differ from the pending record's base are mirrored.
+ */
 export function currentRecords(e: Edits, loaded: Map<string, Rec>): Rec[] {
-  const out: Rec[] = [];
-  for (const [id, r] of loaded) out.push(e.pending.get(id)?.record ?? r);
-  for (const [id, p] of e.pending) if (!loaded.has(id)) out.push(p.record);
-  return out;
+  const out = new Map<string, Rec>();
+  for (const [id, r] of loaded) out.set(id, e.pending.get(id)?.record ?? r);
+  for (const [id, p] of e.pending) if (!loaded.has(id)) out.set(id, p.record);
+  const copied = new Set<string>();
+  for (const [id, p] of e.pending) {
+    const before = e.base.get(id);
+    if (p.kind === "new" || !before || p.record.directed) continue;
+    const now = weightsByTarget(p.record);
+    const was = weightsByTarget(before);
+    for (const t of new Set([...now.keys(), ...was.keys()])) {
+      if (t === id || now.get(t) === was.get(t)) continue;
+      const other = out.get(t);
+      if (!other || other.directed || !other.edges.some((x) => x.to === id)) continue;
+      const mirror = copied.has(t) ? other : clone(RecordSchema, other);
+      copied.add(t);
+      const w = now.get(t);
+      if (w === undefined) mirror.edges = mirror.edges.filter((x) => x.to !== id);
+      else for (const x of mirror.edges) if (x.to === id) x.weight = w;
+      out.set(t, mirror);
+    }
+  }
+  return [...out.values()];
+}
+
+function weightsByTarget(r: Rec): Map<string, number> {
+  const m = new Map<string, number>();
+  for (const x of r.edges) if (!m.has(x.to)) m.set(x.to, x.weight);
+  return m;
 }
 
 /**
@@ -187,7 +203,7 @@ export function editView(
       status.set(x.id, "deleted");
       continue;
     }
-    if (!e.pending.has(x.source)) continue;
+    if (!e.pending.has(x.source) && (x.directed || !e.pending.has(x.target))) continue;
     const old = before.get(x.id);
     if (!old) status.set(x.id, "new");
     else if (old.weight !== x.weight) status.set(x.id, "changed");
