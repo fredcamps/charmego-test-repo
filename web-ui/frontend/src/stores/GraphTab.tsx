@@ -166,7 +166,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
       </div>
       <div className="toolbar graph-edit-bar">
         {(["select", "connect", "add"] as const).map((m) => (
-          <button key={m} aria-pressed={ed.mode === m} onClick={() => ed.changeMode(m)}>
+          <button key={m} aria-pressed={ed.mode === m} onClick={() => ed.changeMode(m)} disabled={ed.saving}>
             {m === "select" ? "Select" : m === "connect" ? "Connect" : "Add node"}
           </button>
         ))}
@@ -189,7 +189,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
           ))}
         </ul>
       )}
-      {ed.saving && <p className="muted">Saving…</p>}
+      {ed.saving && <p className="muted">Saving… Editing is paused until the save finishes.</p>}
       {ed.saveError !== null && (
         <p className="error" role="alert">
           {ed.saveError}
@@ -261,7 +261,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
         onSelect={ed.tapNode}
         onTapBackground={ed.tapBackground}
         onTapEdge={ed.tapEdge}
-        onDeleteKey={ed.deleteSelection}
+        onDeleteKey={ed.saving ? undefined : ed.deleteSelection}
         pending={ed.positions}
       />
       {ed.selection !== null && (
@@ -272,6 +272,8 @@ export function GraphTab({ database, store, info }: { database: string; store: s
             loaded={records}
             schema={schema}
             onChange={ed.edit}
+            onUpdate={ed.update}
+            disabled={ed.saving}
             onRevert={ed.revert}
             onDelete={ed.deleteSelection}
             onPickTarget={ed.setPicking}

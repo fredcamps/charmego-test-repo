@@ -168,6 +168,67 @@ test("connecting to a node that is not loaded checks it with Get", async () => {
   expect(props().edges.map((e) => `${e.source}>${e.target}`).sort()).toEqual(["a>z", "b>z"]);
 });
 
+test("an edit made while a rewire waits for Get survives", async () => {
+  let found!: () => void;
+  const user = await renderEditor({
+    "QueryService/List": () => ({ records: [rec("a", ["b"]), rec("b")], nextPageToken: "" }),
+    "QueryService/Get": () => new Promise((resolve) => (found = () => resolve({ record: rec("zz") }))),
+  });
+  act(() => props().onTapEdge!("d\u0000a\u0000b"));
+  const target = within(inspector()).getByLabelText("Target");
+  await user.clear(target);
+  await user.type(target, "zz");
+  await user.click(within(inspector()).getByRole("button", { name: "Rewire" }));
+  await waitFor(() => expect(calls("QueryService/Get")).toHaveLength(1));
+  const weight = within(inspector()).getByLabelText("Weight");
+  await user.clear(weight);
+  await user.type(weight, "5");
+  await waitFor(() => expect(props().edges).toEqual([expect.objectContaining({ target: "b", weight: 5 })]));
+  await act(async () => found());
+  await waitFor(() => expect(props().edges).toEqual([expect.objectContaining({ source: "a", target: "zz", weight: 5 })]));
+  expect(within(inspector()).getByLabelText("Weight")).toHaveValue("5");
+});
+
+test("a rewire whose edge was removed while Get was pending is dropped", async () => {
+  let found!: () => void;
+  const user = await renderEditor({
+    "QueryService/List": () => ({ records: [rec("a", ["b"]), rec("b")], nextPageToken: "" }),
+    "QueryService/Get": () => new Promise((resolve) => (found = () => resolve({ record: rec("zz") }))),
+  });
+  act(() => props().onTapEdge!("d\u0000a\u0000b"));
+  const target = within(inspector()).getByLabelText("Target");
+  await user.clear(target);
+  await user.type(target, "zz");
+  await user.click(within(inspector()).getByRole("button", { name: "Rewire" }));
+  await waitFor(() => expect(calls("QueryService/Get")).toHaveLength(1));
+  act(() => props().onDeleteKey!());
+  await act(async () => found());
+  expect(await screen.findByText("Edge a → b not found")).toBeInTheDocument();
+  expect(props().edges).toEqual([]);
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+});
+
+test("editing controls are disabled while a save runs", async () => {
+  let done!: () => void;
+  const user = await renderEditor({
+    "QueryService/Get": (b) => ({ record: rec((b as { id: string }).id) }),
+    "DataService/Batch": () => new Promise((resolve) => (done = () => resolve({}))),
+  });
+  act(() => props().onSelect("a"));
+  await user.click(within(inspector()).getByRole("button", { name: "Delete node" }));
+  act(() => props().onSelect("b"));
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await screen.findByText(/Editing is paused/);
+  for (const name of ["Select", "Connect", "Add node", "Save", "Discard"])
+    expect(screen.getByRole("button", { name })).toBeDisabled();
+  expect(within(inspector()).getByRole("button", { name: "Delete node" })).toBeDisabled();
+  expect(within(inspector()).getByRole("button", { name: "Add metadata" })).toBeDisabled();
+  expect(props().onDeleteKey).toBeUndefined();
+  await act(async () => done());
+  await waitFor(() => expect(screen.queryByText(/Editing is paused/)).not.toBeInTheDocument());
+  expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
+});
+
 test("delete key deletes the selection", async () => {
   await renderEditor({});
   act(() => props().onSelect("a"));

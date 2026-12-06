@@ -28,6 +28,13 @@ type Props = {
   schema: Schema | undefined;
   /** New edits; select, when given, is what the inspector shows next (a rewired edge has a new ID). */
   onChange: (next: Edits, select?: Selection) => void;
+  /**
+   * Applies fn to the latest edits and loaded records, for an edit that finishes after a Get; a
+   * thrown refusal is shown by the caller (the inspector may have closed by then).
+   */
+  onUpdate: (fn: (e: Edits, loaded: Map<string, Rec>) => Edits | { edits: Edits; select: Selection }) => void;
+  /** True while a save runs: every control is disabled. */
+  disabled?: boolean;
   onRevert: (id: string) => void;
   /** Deletes the selection. */
   onDelete: () => void;
@@ -46,9 +53,13 @@ export function edgeIdFor(records: Rec[], from: string, to: string): string {
   return id ?? `d\u0000${from}\u0000${to}`;
 }
 
-/** Rewires an edge to `to`; returns the edits and the rewired edge's new ID. */
+/** Rewires an edge to `to`; returns the edits and the rewired edge's new ID. Throws when the edge is gone. */
 export function rewire(e: Edits, loaded: Map<string, Rec>, edgeId: string, to: string): { edits: Edits; edgeId: string } {
   const owner = listingRecord(loaded, e, edgeId);
+  if (!edgesOf(currentRecords(e, loaded)).some((x) => x.id === edgeId)) {
+    const [, a, b] = edgeId.split("\u0000");
+    throw new Error(`Edge ${a} → ${b} not found`);
+  }
   const edits = retargetEdge(e, loaded, edgeId, to);
   return { edits, edgeId: edgeIdFor(currentRecords(edits, loaded), owner, to) };
 }
@@ -79,7 +90,7 @@ export function GraphInspector(p: Props) {
   const records = currentRecords(p.edits, p.loaded);
   const byId = new Map(records.map((r) => [r.id, r]));
   return (
-    <>
+    <fieldset className="graph-inspector" disabled={p.disabled}>
       {p.selection.kind === "node" ? (
         <NodeInspector key={key} {...p} id={p.selection.id} byId={byId} apply={apply} setError={setError} />
       ) : (
@@ -90,7 +101,7 @@ export function GraphInspector(p: Props) {
           {error}
         </p>
       )}
-    </>
+    </fieldset>
   );
 }
 
@@ -276,10 +287,15 @@ function TargetField({
 function OutgoingEdge(p: Inner & { rec: Rec; index: number; to: string; weight: number }) {
   const n = p.index + 1;
   const edgeId = edgeIdFor([...p.byId.values()], p.id, p.to);
-  // Rewire this node's own entry; for an undirected edge another end may be the one listing it.
-  const retarget = (to: string) => {
-    if (listingRecord(p.loaded, p.edits, edgeId) === p.id) return rewire(p.edits, p.loaded, edgeId, to).edits;
-    return addEdge(removeEdge(p.edits, p.loaded, edgeId), p.loaded, p.id, to, p.weight);
+  // Rewire this node's own entry, on the edits current when the target check ends; for an
+  // undirected edge another end may be the one listing it.
+  const retarget = (e: Edits, loaded: Map<string, Rec>, to: string) => {
+    const records = currentRecords(e, loaded);
+    const id = edgeIdFor(records, p.id, p.to);
+    if (listingRecord(loaded, e, id) === p.id) return rewire(e, loaded, id, to).edits;
+    const weight = records.find((r) => r.id === p.id)?.edges.find((x) => x.to === p.to)?.weight;
+    if (weight === undefined) throw new Error(`Edge ${p.id} → ${p.to} not found`);
+    return addEdge(removeEdge(e, loaded, id), loaded, p.id, to, weight);
   };
   return (
     <div className="graph-edge-row">
@@ -293,7 +309,7 @@ function OutgoingEdge(p: Inner & { rec: Rec; index: number; to: string; weight: 
         target={p.to}
         checkTarget={p.checkTarget}
         setError={p.setError}
-        onTarget={(to) => p.apply(() => retarget(to))}
+        onTarget={(to) => p.onUpdate((e, loaded) => retarget(e, loaded, to))}
       />
       <button onClick={() => p.apply(() => removeEdge(p.edits, p.loaded, edgeId))}>Remove</button>
     </div>
@@ -330,16 +346,13 @@ function EdgeInspector(p: Inner & { records: Rec[] }) {
         target={other}
         checkTarget={p.checkTarget}
         setError={p.setError}
-        onTarget={(to) => {
+        onTarget={(to) =>
           // The rewired edge has a new ID, which the inspector follows.
-          try {
-            const r = rewire(p.edits, p.loaded, p.id, to);
-            p.onChange(r.edits, { kind: "edge", id: r.edgeId });
-            p.setError(null);
-          } catch (err) {
-            p.setError(message(err));
-          }
-        }}
+          p.onUpdate((e, loaded) => {
+            const r = rewire(e, loaded, p.id, to);
+            return { edits: r.edits, select: { kind: "edge", id: r.edgeId } };
+          })
+        }
       />
       <div className="toolbar">
         <button aria-pressed={picking} onClick={() => p.onPickTarget(picking ? null : p.id)}>

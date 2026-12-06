@@ -58,6 +58,8 @@ export function useGraphEditor({
   // The latest edits, for actions that finish after a Get; and whether a save is running.
   const editsRef = useRef(edits);
   editsRef.current = edits;
+  const recordsRef = useRef(records);
+  recordsRef.current = records;
   const savingRef = useRef(false);
 
   const graph = useMemo(() => editView(edits, records), [edits, records]);
@@ -101,6 +103,17 @@ export function useGraphEditor({
     setEditError(null);
     setSaveError(null);
   };
+  // Applies fn to the latest edits and records (an edit that finishes after a Get); a refusal shows inline.
+  const update = (fn: (e: Edits, loaded: Map<string, Rec>) => Edits | { edits: Edits; select: Selection }) => {
+    if (savingRef.current) return;
+    try {
+      const r = fn(editsRef.current, recordsRef.current);
+      if ("pending" in r) edit(r);
+      else edit(r.edits, r.select);
+    } catch (err) {
+      setEditError(message(err));
+    }
+  };
   // Runs a graphEdit action; its refusal ("Record x not found") shows inline.
   const tryEdit = (fn: () => Edits, select?: Selection) => {
     try {
@@ -132,16 +145,19 @@ export function useGraphEditor({
   };
 
   const tapNode = (id: string) => {
+    // While a save runs a tap only inspects.
+    if (savingRef.current) {
+      setSelection({ kind: "node", id });
+      return;
+    }
     if (picking !== null) {
       const edgeId = picking;
       withTarget(id, () => {
         setPicking(null);
-        try {
-          const r = rewire(editsRef.current, records, edgeId, id);
-          edit(r.edits, { kind: "edge", id: r.edgeId });
-        } catch (err) {
-          setEditError(message(err));
-        }
+        update((e, loaded) => {
+          const r = rewire(e, loaded, edgeId, id);
+          return { edits: r.edits, select: { kind: "edge", id: r.edgeId } };
+        });
       });
       return;
     }
@@ -160,17 +176,15 @@ export function useGraphEditor({
     const from = connectFrom;
     withTarget(id, () => {
       setConnectFrom(null);
-      try {
-        const next = addEdge(editsRef.current, records, from, id, minWeight);
-        edit(next, { kind: "edge", id: edgeIdFor(currentRecords(next, records), from, id) });
-      } catch (err) {
-        setEditError(message(err));
-      }
+      update((e, loaded) => {
+        const next = addEdge(e, loaded, from, id, minWeight);
+        return { edits: next, select: { kind: "edge", id: edgeIdFor(currentRecords(next, loaded), from, id) } };
+      });
     });
   };
 
   const tapBackground = (pos: { x: number; y: number }) => {
-    if (mode === "add") {
+    if (mode === "add" && !savingRef.current) {
       setPrompt(pos);
       setNewKey("");
       setEditError(null);
@@ -192,7 +206,7 @@ export function useGraphEditor({
   };
 
   const deleteSelection = () => {
-    if (selection === null) return;
+    if (selection === null || savingRef.current) return;
     if (selection.kind === "node") tryEdit(() => deleteNode(edits, records, selection.id));
     else tryEdit(() => removeEdge(edits, records, selection.id), null);
   };
@@ -210,6 +224,9 @@ export function useGraphEditor({
   const save = async () => {
     savingRef.current = true;
     setSaving(true);
+    setConnectFrom(null);
+    setPicking(null);
+    setPrompt(null);
     setSaveError(null);
     try {
       const sent = edits;
@@ -302,6 +319,7 @@ export function useGraphEditor({
     tapEdge: (id: string) => setSelection({ kind: "edge", id }),
     deleteSelection,
     edit,
+    update,
     revert: (id: string) => edit(revert(edits, id)),
     checkTarget,
   };

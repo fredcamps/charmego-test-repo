@@ -329,3 +329,9 @@ a {
   flex-wrap: wrap;
   margin: 4px 0;
 }
+.graph-inspector {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
