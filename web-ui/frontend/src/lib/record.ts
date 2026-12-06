@@ -1,5 +1,5 @@
 import type { MessageInitShape } from "@bufbuild/protobuf";
-import { Engine, FieldType, type RecordSchema, type Schema } from "../gen/charmego/v1/charmego_pb";
+import { Engine, FieldType, type Record as Rec, type RecordSchema, type Schema } from "../gen/charmego/v1/charmego_pb";
 import { parseVector } from "./vector";
 
 export type RecordDraft = {
@@ -9,6 +9,27 @@ export type RecordDraft = {
   directed: boolean;
   edges: { to: string; weight: string }[];
 };
+
+/** The form draft that edits an existing record. */
+export function draftOf(r: Rec): RecordDraft {
+  return {
+    id: r.id,
+    vector: r.vector.join(", "),
+    metadata: Object.entries(r.metadata).map(([key, value]) => ({ key, value })),
+    directed: r.directed,
+    edges: r.edges.map((e) => ({ to: e.to, weight: String(e.weight) })),
+  };
+}
+
+/** An empty choice on an optional enum or bool field means "not set": leave the key out. */
+export function withoutUnsetChoices(d: RecordDraft, s: Schema | undefined): RecordDraft {
+  const fields = s?.fields ?? {};
+  const unset = (m: { key: string; value: string }) => {
+    const f = fields[m.key.trim()];
+    return m.value === "" && f !== undefined && !f.required && (f.type === FieldType.ENUM || f.type === FieldType.BOOL);
+  };
+  return { ...d, metadata: d.metadata.filter((m) => !unset(m)) };
+}
 
 const MAX_UINT64 = 18446744073709551615n;
 

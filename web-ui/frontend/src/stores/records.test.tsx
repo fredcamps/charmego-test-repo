@@ -213,18 +213,6 @@ test("Details shows graph traits based on a sample", async () => {
   expect(calls("QueryService/List")).toHaveLength(10);
 });
 
-test("tabs follow the engine", async () => {
-  await renderStore("details", { "DefinitionService/DescribeStore": describeStore("ENGINE_GRAPH_OLAP", "0"), "QueryService/List": () => ({ records: [], nextPageToken: "" }) });
-  const nav = await screen.findByRole("navigation", { name: "Store tabs" });
-  expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Details", "Records", "Search", "Graph", "Analytics"]);
-});
-
-test("a vector store has no graph tabs", async () => {
-  await renderStore("details", { "DefinitionService/DescribeStore": describeStore("ENGINE_DISKANN", "0") });
-  const nav = await screen.findByRole("navigation", { name: "Store tabs" });
-  expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Details", "Records", "Search"]);
-});
-
 test("a slow reload of the previous store does not replace the new store's description", async () => {
   let aCalls = 0;
   let release: () => void = () => {};

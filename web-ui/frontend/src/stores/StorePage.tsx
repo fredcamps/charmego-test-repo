@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { NavLink, useParams } from "react-router-dom";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { Link, useParams } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
 import { CatalogKind, DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
 import { DeletedNotice } from "../databases/DeletedNotice";
@@ -15,7 +15,7 @@ const AnalyticsTab = lazy(() => import("./AnalyticsTab").then((m) => ({ default:
 
 type Tab = { path: string; label: string };
 
-function tabsFor(engine: Engine): Tab[] {
+export function tabsFor(engine: Engine): Tab[] {
   const tabs: Tab[] = [
     { path: "details", label: "Details" },
     { path: "records", label: "Records" },
@@ -98,11 +98,16 @@ export function StorePage() {
       )}
       {info && desc && (
         <>
-          <nav className="tabs" aria-label="Store tabs">
-            {tabsFor(info.engine).map((t) => (
-              <NavLink key={t.path} to={`${base}/${t.path}`}>
-                {t.label}
-              </NavLink>
+          <nav className="tab-links" aria-label="Store tabs">
+            {tabsFor(info.engine).map((t, i) => (
+              <Fragment key={t.path}>
+                {i > 0 && " | "}
+                {t.path === tab ? (
+                  <span aria-current="page">{t.label}</span>
+                ) : (
+                  <Link to={`${base}/${t.path}`}>{t.label}</Link>
+                )}
+              </Fragment>
             ))}
           </nav>
           {tab === "details" && <DetailsTab key={version} database={database} store={store} desc={desc} onAltered={() => void load()} />}

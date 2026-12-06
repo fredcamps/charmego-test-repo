@@ -176,3 +176,47 @@ test("ConnectedComponents lists largest first and selecting one loads its record
   await user.click(first);
   await waitFor(() => expect(calls("QueryService/Get")).toHaveLength(3));
 });
+
+async function searchTwoHits(routes: Parameters<typeof installFakeBackend>[0] = {}) {
+  const user = await renderTab("search", { engine: "ENGINE_GRAPH" }, {
+    "QueryService/Search": () => ({ hits: [{ record: rec("a", { name: "milk" }), distance: 0 }, { record: rec("b", { name: "tea" }), distance: 0 }] }),
+    ...routes,
+  });
+  await user.type(await screen.findByLabelText("Text"), "x");
+  await user.click(screen.getByRole("button", { name: "Search" }));
+  await screen.findByText("name=milk");
+  return user;
+}
+
+test("search rows have Edit and Delete", async () => {
+  await searchTwoHits();
+  expect(screen.getAllByRole("button", { name: "Edit" })).toHaveLength(2);
+  expect(screen.getAllByRole("button", { name: "Delete" })).toHaveLength(2);
+});
+
+test("Edit opens the record panel and saves immediately", async () => {
+  const user = await searchTwoHits({ "DataService/Update": () => ({}) });
+  const row = screen.getByText("name=milk").closest("tr")!;
+  await user.click(within(row).getByRole("button", { name: "Edit" }));
+  const panel = await screen.findByRole("region", { name: "Open record" });
+  const value = within(panel).getByLabelText("Metadata value 1");
+  await user.clear(value);
+  await user.type(value, "oat milk");
+  await user.click(within(panel).getByRole("button", { name: "Save" }));
+  await screen.findByText("name=oat milk");
+  expect(calls("DataService/Update")).toHaveLength(1);
+  expect(calls("DataService/Update")[0].body).toMatchObject({ record: { id: "a", metadata: { name: "oat milk" } } });
+  expect(calls("QueryService/Search")).toHaveLength(1);
+});
+
+test("Delete asks, then deletes and marks the row", async () => {
+  const user = await searchTwoHits({ "DataService/Delete": () => ({}) });
+  const row = screen.getByText("name=milk").closest("tr")!;
+  await user.click(within(row).getByRole("button", { name: "Delete" }));
+  expect(calls("DataService/Delete")).toHaveLength(0);
+  await user.click(within(row).getByRole("button", { name: "Confirm delete" }));
+  await within(row).findByText("deleted");
+  expect(calls("DataService/Delete")[0].body).toMatchObject({ store: { database: "shop", store: "s" }, id: "a" });
+  expect(within(row).getByRole("button", { name: "Edit" })).toBeDisabled();
+  expect(calls("QueryService/Search")).toHaveLength(1);
+});

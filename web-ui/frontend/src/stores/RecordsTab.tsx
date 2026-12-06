@@ -6,27 +6,16 @@ import {
   DataService,
   QueryService,
   type Record as Rec,
-  FieldType,
   type StoreInfo,
 } from "../gen/charmego/v1/charmego_pb";
 import { applyToPage, type Page } from "../lib/liveList";
-import { buildRecord, compareIds, draftWithSchema, isVectorEngine, schemaProblems, type RecordDraft } from "../lib/record";
+import { buildRecord, compareIds, draftOf, draftWithSchema, isVectorEngine, schemaProblems, withoutUnsetChoices, type RecordDraft } from "../lib/record";
 import { useLiveEvents } from "../live/live";
 import { RecordPanel } from "./RecordPanel";
 
 const PAGE_SIZE = 50;
 
 const emptyDraft: RecordDraft = { id: "", vector: "", metadata: [], directed: false, edges: [] };
-
-function draftOf(r: Rec): RecordDraft {
-  return {
-    id: r.id,
-    vector: r.vector.join(", "),
-    metadata: Object.entries(r.metadata).map(([key, value]) => ({ key, value })),
-    directed: r.directed,
-    edges: r.edges.map((e) => ({ to: e.to, weight: String(e.weight) })),
-  };
-}
 
 function summary(r: Rec): string {
   const e = Object.entries(r.metadata);
@@ -154,13 +143,7 @@ export function RecordsTab({ database, store, info }: { database: string; store:
   };
 
   const save = async (kind: "insert" | "upsert" | "update") => {
-    // An empty choice on an optional enum or bool field means "not set": leave the key out.
-    const fields = info.schema?.fields ?? {};
-    const unset = (m: { key: string; value: string }) => {
-      const f = fields[m.key.trim()];
-      return m.value === "" && f !== undefined && !f.required && (f.type === FieldType.ENUM || f.type === FieldType.BOOL);
-    };
-    const toSend = { ...draft, metadata: draft.metadata.filter((m) => !unset(m)) };
+    const toSend = withoutUnsetChoices(draft, info.schema);
     const built = buildRecord(toSend, info.engine, info.vectorDimension);
     const problems = schemaProblems(toSend, info.schema);
     setFormErrors([...built.errors, ...problems]);
