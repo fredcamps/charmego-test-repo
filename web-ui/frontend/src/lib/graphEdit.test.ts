@@ -213,6 +213,50 @@ describe("the other end of an undirected edge, edited later, is written with the
   });
 });
 
+describe("pending undirected ends agree whatever the base", () => {
+  const pair = () => loadedOf(node("a", false, [["b", 1]]), node("b", false, [["a", 1]]));
+
+  test("removeEdge, setMetadata(b), addEdge(a, b, 1): b lists a again", () => {
+    const loaded = pair();
+    let e = removeEdge(noEdits, loaded, u("a", "b"));
+    e = setMetadata(e, loaded, "b", { k: "v" });
+    e = addEdge(e, loaded, "a", "b", 1);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 1]]);
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 1]]);
+  });
+
+  test("setEdgeWeight 6, setMetadata(b), setEdgeWeight 1: b lists a:1", () => {
+    const loaded = pair();
+    let e = setEdgeWeight(noEdits, loaded, u("a", "b"), 6);
+    e = setMetadata(e, loaded, "b", {});
+    e = setEdgeWeight(e, loaded, u("a", "b"), 1);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 1]]);
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 1]]);
+  });
+
+  test("edits on both ends end with a and b agreeing and the view matching", () => {
+    const loaded = loadedOf(...pair().values(), node("c", false));
+    let e = setMetadata(noEdits, loaded, "a", { n: "1" });
+    e = setMetadata(e, loaded, "b", { n: "2" });
+    e = setEdgeWeight(e, loaded, u("a", "b"), 4);
+    e = removeEdge(e, loaded, u("a", "b"));
+    e = addEdge(e, loaded, "b", "a", 7);
+    e = addEdge(e, loaded, "a", "c", 3);
+    e = setEdgeWeight(e, loaded, u("a", "b"), 9);
+    const a = e.pending.get("a")?.record;
+    const b = e.pending.get("b")?.record;
+    expect(edgesTo(a)).toEqual([["b", 9], ["c", 3]]);
+    expect(edgesTo(b)).toEqual([["a", 9]]);
+    expect([...e.pending.keys()].sort()).toEqual(["a", "b"]);
+    const v = editView(e, loaded);
+    expect(v.edges.map((x) => [x.id, x.weight]).sort()).toEqual([
+      [u("a", "b"), 9],
+      [u("a", "c"), 3],
+    ]);
+    expect(edgesTo(currentRecords(e, loaded).find((r) => r.id === "c"))).toEqual([]);
+  });
+});
+
 test("retargetEdge onto an already-listed target merges into one edge with the retargeted weight", () => {
   const loaded = loadedOf(node("a", true, [["b", 1], ["c", 2]]), node("b", true), node("c", true));
   const e = retargetEdge(noEdits, loaded, d("a", "b"), "c");
