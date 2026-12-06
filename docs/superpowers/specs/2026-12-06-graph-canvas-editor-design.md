@@ -288,6 +288,10 @@ directory as unknown. For every entry that has `RenamedFrom`:
     4. Reopen the stores.
     5. Revoke the old grants.
     6. Call `FinishRename`.
+  - Superseded by the final review: the marker is saved first and the
+    grants are copied only once the rename took effect (marker, directory,
+    reopen, copy, revoke, `FinishRename`), so no grant is written for a
+    name the catalog does not reserve.
   - At startup, the catalog's `Open` finishes any directory rename it
     finds. The server then moves the grants for each pending rename and
     calls `FinishRename`. Every step is safe to repeat.
