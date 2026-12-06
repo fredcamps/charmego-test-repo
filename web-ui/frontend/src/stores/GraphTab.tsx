@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBlocker } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
-import { type Change, QueryService, type Record as Rec, type StoreInfo } from "../gen/charmego/v1/charmego_pb";
+import { type Change, ChangeKind, QueryService, type Record as Rec, type StoreInfo } from "../gen/charmego/v1/charmego_pb";
 import { applyChanges } from "../lib/graph";
 import { FULL_LAYOUT_MAX } from "../lib/graphLayout";
+import { fetchRecords } from "../lib/graphSave";
 import { useLiveEvents } from "../live/live";
 import { GraphInspector } from "./GraphInspector";
 import { GraphView } from "./GraphView";
@@ -34,6 +35,8 @@ export function GraphTab({ database, store, info }: { database: string; store: s
   const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
   // Live changes and readies held back while edits are unsaved.
   const [waiting, setWaiting] = useState(0);
+  // What is waiting: whether a ready came (events may have been missed) and the changes.
+  const held = useRef<{ ready: boolean; changes: Change[] }>({ ready: false, changes: [] });
   const liveRef = useRef(live);
   liveRef.current = live;
   const seq = useRef(0);
@@ -67,6 +70,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     setTotal(null);
     setMatches([]);
     setWaiting(0);
+    held.current = { ready: false, changes: [] };
     void loadFirst();
     return () => {
       seq.current++;
@@ -134,9 +138,38 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     [loadFirst],
   );
 
+  // After held changes with no ready: the loaded records are read again (gone ones dropped), so
+  // the canvas keeps its nodes, then held inserts and upserts are applied as live changes would be.
+  const refreshLoaded = useCallback(
+    async (changes: Change[]) => {
+      const mine = seq.current;
+      let got: Map<string, Rec | null>;
+      try {
+        got = await fetchRecords(ref, [...recordsRef.current.keys()]);
+      } catch (err) {
+        if (mine === seq.current) setError(errorText(err));
+        return;
+      }
+      if (mine !== seq.current) return;
+      // A record just read is newer than a held change to it.
+      const writes = changes.filter(
+        (c) => (c.kind === ChangeKind.INSERT || c.kind === ChangeKind.UPSERT) && c.record && !got.has(c.record.id),
+      );
+      setRecords((m) => {
+        const n = new Map(m);
+        for (const [id, r] of got) {
+          if (r) n.set(id, r);
+          else n.delete(id);
+        }
+        return applyChanges(n, writes, MAX_NODES).records;
+      });
+    },
+    [ref],
+  );
+
   // While edits are unsaved nothing from the server changes the canvas: changes and readies
-  // only count as waiting, and a change to a record with a pending change marks it. Once
-  // nothing is pending (Save, Discard) the waiting updates are read with one reload.
+  // are held and counted, and a change to a record with a pending change marks it. Once
+  // nothing is pending (Save, Discard) the held updates are read in once.
   useLiveEvents((batch) => {
     const changes: Change[] = [];
     let readies = 0;
@@ -146,8 +179,10 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     }
     if (ed.count > 0) {
       ed.markChanges(changes);
-      const held = readies + (liveRef.current ? changes.length : 0);
-      if (held > 0) setWaiting((n) => n + held);
+      if (readies > 0) held.current.ready = true;
+      if (liveRef.current) held.current.changes.push(...changes);
+      const n = readies + (liveRef.current ? changes.length : 0);
+      if (n > 0) setWaiting((w) => w + n);
       return;
     }
     if (readies > 0) {
@@ -162,12 +197,16 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     if (touched.length > 0) setFlash(touched);
   });
 
-  // Nothing pending any more (Save, Discard, the last Revert): the waiting updates are read once.
+  // Nothing pending any more (Save, Discard, the last Revert): the held updates are read once.
+  // A held ready means events may have been missed, so the ready reload runs instead.
   useEffect(() => {
     if (ed.count > 0 || waiting === 0) return;
+    const h = held.current;
+    held.current = { ready: false, changes: [] };
     setWaiting(0);
-    reload();
-  }, [ed.count, waiting, reload]);
+    if (h.ready) reload();
+    else void refreshLoaded(h.changes);
+  }, [ed.count, waiting, reload, refreshLoaded]);
 
   // Unsaved changes: leaving the page asks first, and closing the browser tab warns.
   const unsaved = ed.count > 0;

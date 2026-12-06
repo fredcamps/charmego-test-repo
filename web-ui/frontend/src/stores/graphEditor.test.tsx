@@ -350,11 +350,11 @@ test("live changes wait while edits are pending", async () => {
 });
 
 test('touched records are still marked "changed on server"', async () => {
-  let listed = [rec("a"), rec("b")];
-  const user = await renderEditor({ "QueryService/List": () => ({ records: listed, nextPageToken: "" }) });
+  const server = serverOf([rec("a"), rec("b")]);
+  const user = await renderEditor(server.routes);
   await connect(user, "a", "b");
   await screen.findByText("1 unsaved change");
-  listed = [rec("a", [], { name: "A2" }), rec("b")];
+  server.put(rec("a", [], { name: "A2" }));
   emit("change", change("CHANGE_KIND_UPDATE", rec("a", [], { name: "A2" })));
   expect(await screen.findByText("a: changed on server")).toBeInTheDocument();
   expect(screen.getByText("1 update from the server is waiting")).toBeInTheDocument();
@@ -404,51 +404,139 @@ test("ready waits too", async () => {
   expect(props().status?.get("a")).toBe("deleted");
 });
 
-// One edit (delete b's neighbour a) plus a waiting update to b, ready to Save or Discard.
-async function waitingUpdate() {
-  let listed = [rec("a"), rec("b")];
-  const user = await renderEditor({
-    "QueryService/List": () => ({ records: listed, nextPageToken: "" }),
-    "QueryService/Count": () => ({ count: String(listed.length) }),
-    "QueryService/Get": (b) => ({ record: rec((b as { id: string }).id) }),
-    "DataService/Batch": () => ({}),
-  });
+// A fake server holding records: List, Count and Get read it; Batch applies deletes and inserts.
+function serverOf(initial: ReturnType<typeof rec>[]) {
+  const data = new Map(initial.map((r) => [r.id, r]));
+  const id = (b: unknown) => (b as { id: string }).id;
+  const routes: Record<string, FakeRoute> = {
+    "QueryService/List": () => ({ records: [...data.values()], nextPageToken: "" }),
+    "QueryService/Count": () => ({ count: String(data.size) }),
+    "QueryService/Get": (b) => (data.has(id(b)) ? { record: data.get(id(b)) } : apiError(404, "NOT_FOUND", "no such record")),
+    "DataService/Batch": (b) => {
+      for (const op of (b as { operations: { delete?: string; insert?: ReturnType<typeof rec> }[] }).operations) {
+        if (op.delete) data.delete(op.delete);
+        if (op.insert) data.set(op.insert.id, op.insert);
+      }
+      return {};
+    },
+  };
+  return { routes, put: (r: ReturnType<typeof rec>) => data.set(r.id, r), remove: (k: string) => data.delete(k) };
+}
+
+// Deletes a (one unsaved change) on a server holding the given records.
+async function frozen(initial = [rec("a"), rec("b")], routes: Record<string, FakeRoute> = {}) {
+  const server = serverOf(initial);
+  const user = await renderEditor({ ...server.routes, ...routes });
   act(() => props().onSelect("a"));
   act(() => props().onDeleteKey!());
   await screen.findByText("1 unsaved change");
-  const relayout = props().relayout;
-  listed = [rec("a"), rec("b", [], { name: "B2" })];
+  return { user, server, relayout: props().relayout };
+}
+
+async function save(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument());
+  await settle();
+}
+
+const nodeIds = () => props().nodes.map((n) => n.id).sort();
+
+test("after Save the waiting updates are applied once", async () => {
+  const { user, server, relayout } = await frozen();
+  server.put(rec("b", [], { name: "B2" }));
   emit("change", change("CHANGE_KIND_UPDATE", rec("b", [], { name: "B2" })));
   await screen.findByText("1 update from the server is waiting");
   expect(label("b")).toBe("b");
-  return { user, relayout, setListed: (r: ReturnType<typeof rec>[]) => (listed = r) };
-}
-
-test("after Save the waiting updates are applied once", async () => {
-  const { user, relayout, setListed } = await waitingUpdate();
-  setListed([rec("b", [], { name: "B2" })]);
-  await user.click(screen.getByRole("button", { name: "Save" }));
-  await waitFor(() => expect(label("b")).toBe("B2"));
-  await settle();
+  await save(user);
+  expect(label("b")).toBe("B2");
   expect(calls("DataService/Batch")).toHaveLength(1);
-  expect(calls("QueryService/List")).toHaveLength(2);
+  // The loaded records are read again with Get; the first page is not listed again.
+  expect(calls("QueryService/List")).toHaveLength(1);
+  expect(ids("QueryService/Get").sort()).toEqual(["a", "b"]);
   expect(screen.queryByText(/waiting/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
-  expect(props().nodes.map((n) => n.id)).toEqual(["b"]);
+  expect(nodeIds()).toEqual(["b"]);
   // The reload places new nodes; it does not re-run the layout.
   expect(props().relayout).toBe(relayout);
 });
 
 test("after Discard the same reload happens", async () => {
-  const { user, relayout } = await waitingUpdate();
+  const { user, server, relayout } = await frozen();
+  server.put(rec("b", [], { name: "B2" }));
+  emit("change", change("CHANGE_KIND_UPDATE", rec("b", [], { name: "B2" })));
+  await screen.findByText("1 update from the server is waiting");
   await user.click(screen.getByRole("button", { name: "Discard" }));
   await user.click(screen.getByRole("button", { name: "Confirm discard" }));
   await waitFor(() => expect(label("b")).toBe("B2"));
   await settle();
-  expect(calls("QueryService/List")).toHaveLength(2);
+  expect(calls("QueryService/List")).toHaveLength(1);
+  expect(ids("QueryService/Get").sort()).toEqual(["a", "b"]);
   expect(screen.queryByText(/waiting/)).not.toBeInTheDocument();
-  expect(props().nodes.map((n) => n.id).sort()).toEqual(["a", "b"]);
+  expect(nodeIds()).toEqual(["a", "b"]);
   expect(props().status?.size ?? 0).toBe(0);
+  expect(props().relayout).toBe(relayout);
+});
+
+test("after Save, a node added by Expand is still on the canvas", async () => {
+  const server = serverOf([rec("a"), rec("b", ["z"]), rec("z")]);
+  // z is not on the first page: it comes in by expanding b.
+  const user = await renderEditor({
+    ...server.routes,
+    "QueryService/List": () => ({ records: [rec("a"), rec("b", ["z"])], nextPageToken: "" }),
+  });
+  expect(props().nodes.find((n) => n.id === "z")?.loaded).toBe(false);
+  act(() => props().onSelect("b"));
+  await user.click(screen.getByRole("button", { name: "Expand" }));
+  await waitFor(() => expect(props().nodes.find((n) => n.id === "z")?.loaded).toBe(true));
+  act(() => props().onSelect("a"));
+  act(() => props().onDeleteKey!());
+  await screen.findByText("1 unsaved change");
+  server.put(rec("b", ["z"], { name: "B2" }));
+  emit("change", change("CHANGE_KIND_UPDATE", rec("b", ["z"], { name: "B2" })));
+  await screen.findByText("1 update from the server is waiting");
+  await save(user);
+  expect(label("b")).toBe("B2");
+  expect(nodeIds()).toEqual(["b", "z"]);
+  expect(props().nodes.find((n) => n.id === "z")?.loaded).toBe(true);
+  expect(calls("QueryService/List")).toHaveLength(1);
+});
+
+test("a record inserted live while frozen appears after Save", async () => {
+  const { user, server } = await frozen();
+  server.put(rec("c", ["b"]));
+  emit("change", change("CHANGE_KIND_INSERT", rec("c", ["b"])));
+  await screen.findByText("1 update from the server is waiting");
+  expect(nodeIds()).toEqual(["a", "b"]);
+  await save(user);
+  expect(nodeIds()).toEqual(["b", "c"]);
+  expect(edgeList()).toEqual(["c>b"]);
+  expect(ids("QueryService/Get")).not.toContain("c");
+});
+
+test("a record deleted on the server while frozen is gone after Save", async () => {
+  const { user, server } = await frozen([rec("a"), rec("b"), rec("c")], { "QueryService/Count": () => ({ count: "3" }) });
+  server.remove("c");
+  emit("change", change("CHANGE_KIND_DELETE", undefined, "c"));
+  await screen.findByText("1 update from the server is waiting");
+  expect(nodeIds()).toEqual(["a", "b", "c"]);
+  await save(user);
+  expect(nodeIds()).toEqual(["b"]);
+});
+
+test("with a waiting ready, the first-page reload is used", async () => {
+  const { user, server, relayout } = await frozen();
+  server.put(rec("b", [], { name: "B2" }));
+  server.put(rec("c", []));
+  emit("ready");
+  emit("change", change("CHANGE_KIND_UPDATE", rec("b", [], { name: "B2" })));
+  await screen.findByText("2 updates from the server are waiting");
+  await save(user);
+  expect(calls("QueryService/List")).toHaveLength(2);
+  // Only the pre-check reads a record; the reload lists the first page.
+  expect(ids("QueryService/Get")).toEqual(["a"]);
+  expect(nodeIds()).toEqual(["b", "c"]);
+  expect(label("b")).toBe("B2");
+  expect(screen.getByText("2 of 2 nodes")).toBeInTheDocument();
+  expect(screen.queryByText(/waiting/)).not.toBeInTheDocument();
   expect(props().relayout).toBe(relayout);
 });
 
