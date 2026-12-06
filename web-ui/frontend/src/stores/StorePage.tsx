@@ -2,7 +2,9 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { NavLink, useParams } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
 import { CatalogKind, DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
+import { DeletedNotice } from "../databases/DeletedNotice";
 import { useLiveEvents, useLiveScope } from "../live/live";
+import { useDatabaseFollow } from "../live/useDatabaseFollow";
 import { DetailsTab } from "./DetailsTab";
 import { RecordsTab } from "./RecordsTab";
 import { SearchTab } from "./SearchTab";
@@ -27,6 +29,10 @@ function tabsFor(engine: Engine): Tab[] {
 export function StorePage() {
   const { database = "", store = "", tab = "details" } = useParams();
   useLiveScope({ database, stores: [store] });
+  const { deleted } = useDatabaseFollow(
+    database,
+    (n) => `/db/${encodeURIComponent(n)}/${encodeURIComponent(store)}/${encodeURIComponent(tab)}`,
+  );
   const [desc, setDesc] = useState<DescribeStoreResponse | null>(null);
   const [version, setVersion] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -68,6 +74,16 @@ export function StorePage() {
     if (batch.some((ev) => ev.type === "ready" || altered(ev))) void load();
   });
 
+  if (deleted) {
+    return (
+      <section>
+        <h1>
+          {database} / {store}
+        </h1>
+        <DeletedNotice />
+      </section>
+    );
+  }
   const info = desc?.store;
   const base = `/db/${encodeURIComponent(database)}/${encodeURIComponent(store)}`;
   return (

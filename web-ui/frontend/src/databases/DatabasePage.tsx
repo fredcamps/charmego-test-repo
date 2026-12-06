@@ -7,18 +7,26 @@ import { useLiveEvents, useLiveScope } from "../live/live";
 import { useSession } from "../session/session";
 import { StoreCreateForm } from "../stores/StoreCreateForm";
 import { AccessSection } from "./AccessSection";
+import { useDatabaseFollow } from "../live/useDatabaseFollow";
 import { ConfirmByName } from "./ConfirmByName";
+import { DeletedNotice } from "./DeletedNotice";
 
 const RELOAD_ON = new Set([CatalogKind.STORE_CREATED, CatalogKind.STORE_DROPPED, CatalogKind.STORE_ALTERED]);
 
 const engineName = (e: Engine) => (Engine[e] ?? "unknown").toLowerCase().replace(/_/g, "-");
 
+/** Keyed on the name, so local state (open forms, confirmations) never carries over to another database. */
 export function DatabasePage() {
   const { name = "" } = useParams();
+  return <DatabasePageInner key={name} name={name} />;
+}
+
+function DatabasePageInner({ name }: { name: string }) {
   const { session } = useSession();
   const superuser = !!session?.superuser;
   const navigate = useNavigate();
   useLiveScope({ database: name });
+  const { deleted } = useDatabaseFollow(name, (n) => `/databases/${encodeURIComponent(n)}`);
   const [stores, setStores] = useState<StoreInfo[] | null>(null);
   const [error, setError] = useState("");
   const [creating, setCreating] = useState(false);
@@ -74,6 +82,14 @@ export function DatabasePage() {
     }
   }
 
+  if (deleted) {
+    return (
+      <div>
+        <h1>{name}</h1>
+        <DeletedNotice />
+      </div>
+    );
+  }
   return (
     <div>
       <h1>{name}</h1>

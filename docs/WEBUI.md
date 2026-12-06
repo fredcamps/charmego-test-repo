@@ -164,6 +164,16 @@ reloads does not reopen it.
   log in again or fix the request first. A request with no valid session
   gets a plain 401 JSON response instead of a stream.
 
+### Databases screen
+
+`/databases` lists the databases the session can see, with the access summary
+column for superusers. `/databases/<name>` shows the database's stores (create
+and drop are open to everyone; the server enforces ADMIN and a refusal shows
+inline) and, for superusers only, the rename form, delete, and the Access
+section that grants or revokes a privilege per user. Open database and store
+pages follow a rename through the live `catalog` events and show "This database
+was deleted" with a link back to `/databases` after a delete.
+
 ### Static files
 
 When `-static-dir` is set, files are served from it. A `GET` for a path

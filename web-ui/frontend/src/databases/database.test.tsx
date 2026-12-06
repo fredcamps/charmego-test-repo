@@ -250,3 +250,31 @@ test("ACCESS_CHANGED reloads the users", async () => {
   FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_ACCESS_CHANGED", database: "shop" });
   await waitFor(() => expect(calls("ControlService/ListUsers").length).toBeGreaterThan(before));
 });
+
+test("DatabasePage follows a rename", async () => {
+  await renderPage();
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_DATABASE_RENAMED", database: "shop", newName: "store2" });
+  await waitFor(() => expect(screen.getByTestId("where")).toHaveTextContent("/databases/store2"));
+});
+
+test("an open store-drop confirm does not survive a rename navigation", async () => {
+  const user = await renderPage();
+  await user.click(within(row("products")).getByRole("button", { name: "Drop" }));
+  expect(screen.getByLabelText("Type products to confirm")).toBeInTheDocument();
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_DATABASE_RENAMED", database: "shop", newName: "store2" });
+  await waitFor(() => expect(screen.getByTestId("where")).toHaveTextContent("/databases/store2"));
+  await screen.findByText("products");
+  expect(screen.queryByLabelText("Type products to confirm")).toBeNull();
+});
+
+test("DatabasePage shows the deleted notice", async () => {
+  await renderPage();
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_DATABASE_DROPPED", database: "shop" });
+  expect(await screen.findByText("This database was deleted")).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Back to databases" })).toHaveAttribute("href", "/databases");
+  expect(screen.queryByRole("button", { name: "New store" })).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Access" })).toBeNull();
+});
