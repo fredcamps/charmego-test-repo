@@ -15,6 +15,8 @@ const MAX_NODES = 10000;
 const SEARCH_HITS = 100;
 
 const counterText = (n: number) => (n === 1 ? "1 unsaved change" : `${n} unsaved changes`);
+const waitingText = (n: number) =>
+  n === 1 ? "1 update from the server is waiting" : `${n} updates from the server are waiting`;
 
 export function GraphTab({ database, store, info }: { database: string; store: string; info: StoreInfo }) {
   const schema = info.schema;
@@ -30,6 +32,8 @@ export function GraphTab({ database, store, info }: { database: string; store: s
   const [relayout, setRelayout] = useState(0);
   const [confirmRelayout, setConfirmRelayout] = useState(false);
   const [layoutNotice, setLayoutNotice] = useState<string | null>(null);
+  // Live changes and readies held back while edits are unsaved.
+  const [waiting, setWaiting] = useState(0);
   const liveRef = useRef(live);
   liveRef.current = live;
   const seq = useRef(0);
@@ -62,6 +66,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     setNext("");
     setTotal(null);
     setMatches([]);
+    setWaiting(0);
     void loadFirst();
     return () => {
       seq.current++;
@@ -120,29 +125,49 @@ export function GraphTab({ database, store, info }: { database: string; store: s
 
   const ed = useGraphEditor({ ref, schema, records, setRecords, onError: setError });
 
-  // Pending changes survive live updates. A ready reloads the loaded records, then checks the
-  // touched ones; a change to a record with a pending change marks it and only updates the
-  // loaded copy, which pending shows over.
+  const edRef = useRef(ed);
+  edRef.current = ed;
+  // The reload a ready runs: the first page again, then the touched records are checked. Nodes
+  // that are new to the canvas are placed beside their neighbours; nothing is laid out again.
+  const reload = useCallback(
+    () => void loadFirst().then((shown) => (shown ? edRef.current.recheck() : undefined)),
+    [loadFirst],
+  );
+
+  // While edits are unsaved nothing from the server changes the canvas: changes and readies
+  // only count as waiting, and a change to a record with a pending change marks it. Once
+  // nothing is pending (Save, Discard) the waiting updates are read with one reload.
   useLiveEvents((batch) => {
     const changes: Change[] = [];
-    let ready = false;
+    let readies = 0;
     for (const ev of batch) {
-      if (ev.type === "ready") ready = true;
+      if (ev.type === "ready") readies++;
       else if (ev.type === "change" && ev.change.store === store) changes.push(ev.change);
     }
-    if (ready) {
-      void loadFirst().then((shown) => (shown ? ed.recheck() : undefined));
+    if (ed.count > 0) {
+      ed.markChanges(changes);
+      const held = readies + (liveRef.current ? changes.length : 0);
+      if (held > 0) setWaiting((n) => n + held);
       return;
     }
-    if (changes.length === 0) return;
-    ed.markChanges(changes);
-    if (!liveRef.current) return;
+    if (readies > 0) {
+      reload();
+      return;
+    }
+    if (changes.length === 0 || !liveRef.current) return;
     const r = applyChanges(recordsRef.current, changes, MAX_NODES);
     recordsRef.current = r.records;
     setRecords(r.records);
     const touched = r.touched.filter((id) => !ed.edits.pending.has(id));
     if (touched.length > 0) setFlash(touched);
   });
+
+  // Nothing pending any more (Save, Discard, the last Revert): the waiting updates are read once.
+  useEffect(() => {
+    if (ed.count > 0 || waiting === 0) return;
+    setWaiting(0);
+    reload();
+  }, [ed.count, waiting, reload]);
 
   // Unsaved changes: leaving the page asks first, and closing the browser tab warns.
   const unsaved = ed.count > 0;
@@ -210,6 +235,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
           Re-layout
         </button>
         <span className="spacer" />
+        {waiting > 0 && <span className="muted">{waitingText(waiting)}</span>}
         {ed.count > 0 && <span className="pending-count">{counterText(ed.count)}</span>}
         <button onClick={() => void ed.save()} disabled={ed.count === 0 || ed.problems.length > 0 || ed.saving}>
           Save

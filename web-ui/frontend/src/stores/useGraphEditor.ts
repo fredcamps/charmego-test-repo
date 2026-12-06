@@ -290,7 +290,7 @@ export function useGraphEditor({
     setEdits(next);
   };
 
-  // Live changes to records with a pending change mark them; the caller applies the changes.
+  // Live changes to records with a pending change mark them; the caller holds the changes until nothing is pending.
   // While a save runs they are its own writes (or its check fails and names the record).
   const markChanges = (changes: Change[]) => {
     if (savingRef.current) return;
