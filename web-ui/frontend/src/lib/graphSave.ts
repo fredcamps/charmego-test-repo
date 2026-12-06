@@ -125,7 +125,7 @@ export async function saveEdits(
     await rpc(DataService.method.batch, { store: ref, operations }, { signal });
   } catch (err) {
     if (!(err instanceof ApiError)) throw err;
-    if (err.code === "ABORTED") throw new SaveError(`ABORTED: ${err.message}`);
+    if (err.code === "ABORTED") throw new SaveError(`ABORTED: ${err.message}; reload it or discard your change.`);
     const index = /operation (\d+)/.exec(err.message)?.[1];
     const owner = index === undefined ? undefined : owners[Number(index)];
     throw new SaveError(owner === undefined ? `${err.code}: ${err.message}` : `${owner}: ${err.code}: ${err.message}`);

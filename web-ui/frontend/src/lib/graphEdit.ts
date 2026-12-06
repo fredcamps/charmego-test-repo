@@ -190,7 +190,7 @@ export function removeEdge(e: Edits, loaded: Map<string, Rec>, edgeId: string): 
   });
 }
 
-/** Marks a loaded record deleted; a new record is simply dropped. Edges into it are left as they are. */
+/** Marks a loaded record deleted; a new record is dropped with every pending edge to it. */
 export function deleteNode(e: Edits, loaded: Map<string, Rec>, id: string): Edits {
   const p = e.pending.get(id);
   if (p?.kind === "new") return revert(e, id);
@@ -201,11 +201,22 @@ export function deleteNode(e: Edits, loaded: Map<string, Rec>, id: string): Edit
   return { ...e, pending, base: withBase(e.base, loaded, id, p?.kind) };
 }
 
-/** Drops the pending entry, base and server mark of id only; other records that reference it are untouched. */
+/**
+ * Drops the pending entry, base and server mark of id. Reverting a new record also strips every
+ * edge to it from the other pending records (it never reaches the server, so they would dangle);
+ * otherwise other records that reference id are untouched.
+ */
 export function revert(e: Edits, id: string): Edits {
   if (!e.pending.has(id) && !e.base.has(id) && !e.serverMarks.has(id)) return e;
   const pending = new Map(e.pending);
+  const wasNew = pending.get(id)?.kind === "new";
   pending.delete(id);
+  if (wasNew) {
+    for (const [t, q] of pending) {
+      const r = withEntry(q.record, id, undefined, false);
+      if (r !== q.record) pending.set(t, { ...q, record: r });
+    }
+  }
   const base = new Map(e.base);
   base.delete(id);
   const serverMarks = new Map(e.serverMarks);

@@ -125,7 +125,7 @@ describe("saveEdits", () => {
     expect(err.message).toBe("INTERNAL: boom");
   });
 
-  test("ABORTED shows the server message", async () => {
+  test("ABORTED shows the server message with advice", async () => {
     const loaded = loadedOf(node("a", true));
     const e = addEdge(noEdits, loaded, "a", "b", 1);
     fb = installFakeBackend({
@@ -133,6 +133,6 @@ describe("saveEdits", () => {
       "DataService/Batch": () => apiError(409, "ABORTED", 'metadata of record "a" changed'),
     });
     const err = await saveEdits(ref, e).catch((x) => x);
-    expect(err.message).toBe('ABORTED: metadata of record "a" changed');
+    expect(err.message).toBe('ABORTED: metadata of record "a" changed; reload it or discard your change.');
   });
 });

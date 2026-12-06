@@ -18,6 +18,7 @@ import {
   setMetadata,
   type Edits,
 } from "./graphEdit";
+import { buildBatch } from "./graphSave";
 
 const node = (id: string, directed: boolean, edges: [string, number][] = [], metadata: Record<string, string> = {}): Rec =>
   create(RecordSchema, { id, directed, metadata, edges: edges.map(([to, weight]) => ({ to, weight })) });
@@ -284,18 +285,45 @@ describe("deleteNode", () => {
     const e = deleteNode(addNode(noEdits, loadedOf(), "n", false, {}), loadedOf(), "n");
     expect(e.pending.size).toBe(0);
   });
+
+  test("of a new record with an incoming pending edge drops the edge; buildBatch has none to it", () => {
+    const loaded = loadedOf(node("a", true));
+    let e: Edits = addNode(noEdits, loaded, "n", true, {});
+    e = addEdge(e, loaded, "a", "n", 1);
+    e = deleteNode(e, loaded, "n");
+    expect(e.pending.has("n")).toBe(false);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([]);
+    expect(editView(e, loaded).nodes.map((x) => x.id)).toEqual(["a"]);
+    for (const o of buildBatch(e).operations) {
+      if (o.op?.case === "update" || o.op?.case === "insert") {
+        expect((o.op.value.edges ?? []).some((x) => x.to === "n")).toBe(false);
+      }
+      if (o.op?.case === "check") expect(o.op.value.id).not.toBe("n");
+    }
+  });
 });
 
-test("revert drops only that record's own pending entry", () => {
-  const loaded = loadedOf(node("a", true));
+test("revert of a new record drops it and the pending edges to it", () => {
+  const loaded = loadedOf(node("a", true), node("b", false));
   let e: Edits = addNode(noEdits, loaded, "n", true, {});
   e = addEdge(e, loaded, "a", "n", 1);
+  e = addEdge(e, loaded, "b", "n", 2);
   e = revert(e, "n");
   expect(e.pending.has("n")).toBe(false);
-  expect(edgesTo(e.pending.get("a")?.record)).toEqual([["n", 1]]);
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([]);
+  expect(edgesTo(e.pending.get("b")?.record)).toEqual([]);
   const v = editView(e, loaded);
-  expect(v.nodes.find((x) => x.id === "n")).toMatchObject({ loaded: false });
-  expect(v.edges.map((x) => x.id)).toEqual([d("a", "n")]);
+  expect(v.nodes.find((x) => x.id === "n")).toBeUndefined();
+  expect(v.edges).toEqual([]);
+});
+
+test("revert of a new undirected record also clears mirrored entries", () => {
+  const loaded = loadedOf(node("a", false));
+  let e: Edits = addNode(noEdits, loaded, "n", false, {});
+  e = addEdge(e, loaded, "a", "n", 1);
+  e = revert(e, "n");
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([]);
+  expect(editView(e, loaded).nodes.map((x) => x.id)).toEqual(["a"]);
 });
 
 test("revert of a changed record drops its base too", () => {
