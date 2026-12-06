@@ -352,6 +352,38 @@ func TestEvents_databaseDropped(t *testing.T) {
 	s.ended(t, 3*time.Second)
 }
 
+func TestEvents_databaseRenamed(t *testing.T) {
+	h := newHarness(t)
+	c := h.login("admin", adminPassword)
+	h.rpc(c, "DefinitionService/CreateDatabase", map[string]any{"name": "shop"})
+	s := h.events(c, "database=shop")
+	s.waitFor(t, "ready", 3*time.Second)
+	h.rpc(c, "DefinitionService/RenameDatabase", map[string]any{"name": "shop", "newName": "store2"})
+	var renames int
+	for {
+		ev, ok := s.next(t, 5*time.Second)
+		if !ok {
+			t.Fatal("stream ended without reset")
+		}
+		if ev.name == "catalog" && ev.data["kind"] == "CATALOG_KIND_DATABASE_RENAMED" {
+			renames++
+			if ev.data["newName"] != "store2" {
+				t.Fatalf("catalog = %v", ev.data)
+			}
+		}
+		if ev.name == "reset" {
+			if ev.data["reason"] != "database renamed" {
+				t.Fatalf("reset = %v", ev.data)
+			}
+			break
+		}
+	}
+	if renames != 1 {
+		t.Fatalf("DATABASE_RENAMED events = %d, want 1", renames)
+	}
+	s.ended(t, 3*time.Second)
+}
+
 // dropSinks closes every sink of the hub's feeds of kind, as the hub does
 // with a sink that is too slow.
 func dropSinks(hb *hub, kind feedKind) {

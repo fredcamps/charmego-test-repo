@@ -155,7 +155,7 @@ reloads does not reopen it.
 
 - **Health:** when CharmeGo is unreachable, `health` reports `NOT_SERVING`.
 - **`reset`** ends the stream; reconnect (the browser does this on its own).
-  Reasons: `"lagged"` (the client read too slowly), `"database dropped"`, and
+  Reasons: `"lagged"` (the client read too slowly), `"database dropped"`, `"database renamed"`, and
   `"upstream unavailable"` (CharmeGo went away, or the backend is shutting
   down; sent with `retry: 5000`, so the browser waits 5 s).
 - **`error`** ends the stream for `UNAUTHENTICATED` (the session ended, for

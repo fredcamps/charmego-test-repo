@@ -29,6 +29,7 @@ const (
 // Reasons of reset events.
 const (
 	resetDropped     = "database dropped"
+	resetRenamed     = "database renamed"
 	resetLagged      = "lagged"
 	resetUnavailable = "upstream unavailable"
 )
@@ -64,12 +65,13 @@ type feedKey struct {
 
 // feed is one upstream (a Watch stream or a poller) shared by its sinks.
 type feed struct {
-	key    feedKey
-	cancel context.CancelFunc
-	sinks  map[sink]struct{}
-	ready  bool        // Watch: the upstream sent ready
-	last   *sinkEvent  // pollers: the latest value, replayed to new sinks
-	linger *time.Timer // set while the feed has no sinks
+	key     feedKey
+	cancel  context.CancelFunc
+	sinks   map[sink]struct{}
+	ready   bool        // Watch: the upstream sent ready
+	renamed bool        // Watch: the watched database was renamed (guarded by hub.mu)
+	last    *sinkEvent  // pollers: the latest value, replayed to new sinks
+	linger  *time.Timer // set while the feed has no sinks
 }
 
 // hub multiplexes upstream Watch streams and pollers onto SSE sinks. Sends
@@ -297,6 +299,11 @@ func (h *hub) runWatch(ctx context.Context, f *feed) {
 			h.broadcast(ctx, f, sinkEvent{Name: "change", Data: marshal(e.Change), store: e.Change.GetStore()}, false)
 		case *pb.WatchEvent_Catalog:
 			c := e.Catalog
+			if c.GetKind() == pb.CatalogKind_CATALOG_KIND_DATABASE_RENAMED && c.GetDatabase() == f.key.database {
+				h.mu.Lock()
+				f.renamed = true
+				h.mu.Unlock()
+			}
 			h.broadcast(ctx, f, sinkEvent{Name: "catalog", Data: marshal(c), store: c.GetStore(), database: c.GetDatabase()}, false)
 		}
 	}
@@ -304,7 +311,7 @@ func (h *hub) runWatch(ctx context.Context, f *feed) {
 		return
 	}
 	h.mu.Lock()
-	ready := f.ready
+	ready, renamed := f.ready, f.renamed
 	h.mu.Unlock()
 	code := status.Code(err)
 	if errors.Is(err, io.EOF) {
@@ -315,6 +322,8 @@ func (h *hub) runWatch(ctx context.Context, f *feed) {
 	case code == codes.Unauthenticated, code == codes.PermissionDenied, code == codes.InvalidArgument,
 		code == codes.NotFound && !ready: // a missing database: reconnecting would not help
 		h.end(ctx, f, errorEvent(err))
+	case code == codes.NotFound && renamed:
+		h.end(ctx, f, resetEvent(resetRenamed))
 	case code == codes.NotFound:
 		h.end(ctx, f, resetEvent(resetDropped))
 	case code == codes.ResourceExhausted:
