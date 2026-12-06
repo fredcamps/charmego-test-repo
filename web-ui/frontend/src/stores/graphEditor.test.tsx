@@ -424,8 +424,11 @@ function serverOf(initial: ReturnType<typeof rec>[]) {
 }
 
 // Deletes a (one unsaved change) on a server holding the given records.
-async function frozen(initial = [rec("a"), rec("b")], routes: Record<string, FakeRoute> = {}) {
-  const server = serverOf(initial);
+async function frozen(
+  initial = [rec("a"), rec("b")],
+  routes: Record<string, FakeRoute> = {},
+  server = serverOf(initial),
+) {
   const user = await renderEditor({ ...server.routes, ...routes });
   act(() => props().onSelect("a"));
   act(() => props().onDeleteKey!());
@@ -457,6 +460,36 @@ test("after Save the waiting updates are applied once", async () => {
   expect(nodeIds()).toEqual(["b"]);
   // The reload places new nodes; it does not re-run the layout.
   expect(props().relayout).toBe(relayout);
+});
+
+test("a live change that arrives while the post-Save re-read runs is kept", async () => {
+  let gets = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const server = serverOf([rec("a"), rec("b")]);
+  const get = server.routes["QueryService/Get"];
+  // The Save pre-check's Get answers at once; the re-read's Gets wait for the gate.
+  const { user } = await frozen(
+    [],
+    {
+      "QueryService/Get": (b) => {
+        const res = get(b);
+        return ++gets === 1 ? res : gate.then(() => res);
+      },
+    },
+    server,
+  );
+  server.put(rec("b", [], { name: "B2" }));
+  emit("change", change("CHANGE_KIND_UPDATE", rec("b", [], { name: "B2" })));
+  await screen.findByText("1 update from the server is waiting");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(ids("QueryService/Get")).toEqual(["a", "b"]));
+  server.put(rec("b", [], { name: "B3" }));
+  emit("change", change("CHANGE_KIND_UPDATE", rec("b", [], { name: "B3" })));
+  await waitFor(() => expect(label("b")).toBe("B3"));
+  await act(async () => release());
+  await settle();
+  expect(label("b")).toBe("B3");
 });
 
 test("after Discard the same reload happens", async () => {

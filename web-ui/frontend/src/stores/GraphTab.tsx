@@ -138,26 +138,39 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     [loadFirst],
   );
 
+  // While refreshLoaded's Gets run: the IDs live changes have written since, which are newer.
+  const liveDuring = useRef<Set<string> | null>(null);
+
   // After held changes with no ready: the loaded records are read again (gone ones dropped), so
   // the canvas keeps its nodes, then held inserts and upserts are applied as live changes would be.
   const refreshLoaded = useCallback(
     async (changes: Change[]) => {
       const mine = seq.current;
+      const seen = new Set<string>();
+      liveDuring.current = seen;
       let got: Map<string, Rec | null>;
       try {
         got = await fetchRecords(ref, [...recordsRef.current.keys()]);
       } catch (err) {
         if (mine === seq.current) setError(errorText(err));
         return;
+      } finally {
+        if (liveDuring.current === seen) liveDuring.current = null;
       }
       if (mine !== seq.current) return;
-      // A record just read is newer than a held change to it.
+      // A record just read is newer than a held change to it; a live change applied while
+      // reading is newer than both.
       const writes = changes.filter(
-        (c) => (c.kind === ChangeKind.INSERT || c.kind === ChangeKind.UPSERT) && c.record && !got.has(c.record.id),
+        (c) =>
+          (c.kind === ChangeKind.INSERT || c.kind === ChangeKind.UPSERT) &&
+          c.record &&
+          !got.has(c.record.id) &&
+          !seen.has(c.record.id),
       );
       setRecords((m) => {
         const n = new Map(m);
         for (const [id, r] of got) {
+          if (seen.has(id)) continue;
           if (r) n.set(id, r);
           else n.delete(id);
         }
@@ -190,6 +203,8 @@ export function GraphTab({ database, store, info }: { database: string; store: s
       return;
     }
     if (changes.length === 0 || !liveRef.current) return;
+    const during = liveDuring.current;
+    if (during) for (const c of changes) during.add(c.record?.id ?? c.id);
     const r = applyChanges(recordsRef.current, changes, MAX_NODES);
     recordsRef.current = r.records;
     setRecords(r.records);
