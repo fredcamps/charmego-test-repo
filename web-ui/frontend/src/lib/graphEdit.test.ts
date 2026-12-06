@@ -1,0 +1,227 @@
+import { create } from "@bufbuild/protobuf";
+import { describe, expect, test } from "vitest";
+import { RecordSchema, type Record as Rec } from "../gen/charmego/v1/charmego_pb";
+import {
+  addEdge,
+  addNode,
+  currentRecords,
+  deleteNode,
+  editView,
+  listingRecord,
+  noEdits,
+  pendingCount,
+  removeEdge,
+  retargetEdge,
+  revert,
+  setEdgeWeight,
+  setMetadata,
+  type Edits,
+} from "./graphEdit";
+
+const node = (id: string, directed: boolean, edges: [string, number][] = [], metadata: Record<string, string> = {}): Rec =>
+  create(RecordSchema, { id, directed, metadata, edges: edges.map(([to, weight]) => ({ to, weight })) });
+
+const loadedOf = (...rs: Rec[]) => new Map(rs.map((r) => [r.id, r]));
+
+const edgesTo = (r: Rec | undefined) => r?.edges.map((e) => [e.to, e.weight]);
+
+const u = (a: string, b: string) => `u\u0000${a}\u0000${b}`;
+const d = (a: string, b: string) => `d\u0000${a}\u0000${b}`;
+
+describe("addNode", () => {
+  test("adds a new record with no edges", () => {
+    const e = addNode(noEdits, loadedOf(), "n", true, { name: "N" });
+    const p = e.pending.get("n");
+    expect(p?.kind).toBe("new");
+    expect(p?.record).toMatchObject({ id: "n", directed: true, metadata: { name: "N" }, edges: [] });
+    expect(e.base.has("n")).toBe(false);
+    expect(noEdits.pending.size).toBe(0);
+  });
+
+  test.each([
+    ["empty key", "", "Key is empty"],
+    ["loaded key", "a", "Key a is already used"],
+    ["pending key", "n", "Key n is already used"],
+  ])("%s throws", (_name, id, message) => {
+    const e = addNode(noEdits, loadedOf(node("a", false)), "n", false, {});
+    expect(() => addNode(e, loadedOf(node("a", false)), id, false, {})).toThrow(new Error(message));
+  });
+});
+
+describe("setMetadata", () => {
+  test("on a loaded record makes it changed and records its base once", () => {
+    const a = node("a", false, [], { name: "A" });
+    const loaded = loadedOf(a);
+    const e1 = setMetadata(noEdits, loaded, "a", { name: "A1" });
+    expect(e1.pending.get("a")).toMatchObject({ kind: "changed", record: { metadata: { name: "A1" } } });
+    expect(e1.base.get("a")?.metadata).toEqual({ name: "A" });
+    const e2 = setMetadata(e1, loaded, "a", { name: "A2" });
+    expect(e2.pending.get("a")?.record.metadata).toEqual({ name: "A2" });
+    expect(e2.base.get("a")?.metadata).toEqual({ name: "A" });
+    expect(a.metadata).toEqual({ name: "A" });
+  });
+
+  test("on a new record keeps it new", () => {
+    const e = setMetadata(addNode(noEdits, loadedOf(), "n", false, {}), loadedOf(), "n", { x: "1" });
+    expect(e.pending.get("n")).toMatchObject({ kind: "new", record: { metadata: { x: "1" } } });
+    expect(e.base.has("n")).toBe(false);
+  });
+});
+
+describe("addEdge", () => {
+  test("changes the source's edges only", () => {
+    const a = node("a", true);
+    const b = node("b", true);
+    const e = addEdge(noEdits, loadedOf(a, b), "a", "b", 2);
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 2]]);
+    expect(e.pending.has("b")).toBe(false);
+    expect(a.edges).toEqual([]);
+  });
+
+  test("on two undirected nodes goes on from and the view shows one edge", () => {
+    const loaded = loadedOf(node("a", false), node("b", false));
+    const e = addEdge(noEdits, loaded, "b", "a", 3);
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 3]]);
+    expect(e.pending.has("a")).toBe(false);
+    const v = editView(e, loaded);
+    expect(v.edges).toEqual([{ id: u("a", "b"), source: "b", target: "a", weight: 3, directed: false }]);
+  });
+});
+
+test("undirected edge edits change the listing record only", () => {
+  const loaded = loadedOf(node("a", false, [["b", 1]]), node("b", false));
+  const e = setEdgeWeight(noEdits, loaded, u("a", "b"), 5);
+  expect([...e.pending.keys()]).toEqual(["a"]);
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 5]]);
+  const v = editView(e, loaded);
+  expect(v.edges).toHaveLength(1);
+  expect(v.edges[0]).toMatchObject({ id: u("a", "b"), weight: 5 });
+});
+
+test("setEdgeWeight works when the other end lists the undirected edge", () => {
+  const loaded = loadedOf(node("a", false), node("b", false, [["a", 1]]));
+  expect(listingRecord(loaded, noEdits, u("a", "b"))).toBe("b");
+  const e = setEdgeWeight(noEdits, loaded, u("a", "b"), 4);
+  expect([...e.pending.keys()]).toEqual(["b"]);
+  expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 4]]);
+});
+
+describe("listingRecord", () => {
+  const loaded = loadedOf(node("a", false, [["b", 1]]), node("b", false, [["a", 1]]), node("c", true, [["a", 1]]));
+  test.each([
+    ["directed edge: its source", d("c", "a"), "c"],
+    ["mirrored undirected pair: the source edgesOf names", u("a", "b"), "a"],
+  ])("%s", (_name, id, want) => {
+    expect(listingRecord(loaded, noEdits, id)).toBe(want);
+  });
+});
+
+test("retargetEdge replaces to and keeps the weight", () => {
+  const loaded = loadedOf(node("a", true, [["b", 7]]), node("b", true), node("c", true));
+  const e = retargetEdge(noEdits, loaded, d("a", "b"), "c");
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([["c", 7]]);
+  expect(editView(e, loaded).edges.map((x) => x.id)).toEqual([d("a", "c")]);
+});
+
+test("removeEdge drops it", () => {
+  const loaded = loadedOf(node("a", true, [["b", 1], ["c", 2]]), node("b", true), node("c", true));
+  const e = removeEdge(noEdits, loaded, d("a", "b"));
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([["c", 2]]);
+  expect(editView(e, loaded).edges.map((x) => x.id)).toEqual([d("a", "c")]);
+});
+
+test("removeEdge on a mirrored undirected pair removes it from the view", () => {
+  const loaded = loadedOf(node("a", false, [["b", 1]]), node("b", false, [["a", 1]]));
+  const e = removeEdge(noEdits, loaded, u("a", "b"));
+  expect(editView(e, loaded).edges).toEqual([]);
+});
+
+describe("deleteNode", () => {
+  test("marks it deleted; edges into it are deleted and their sources stay unpending", () => {
+    const loaded = loadedOf(node("a", true, [["x", 1]]), node("x", true, [["b", 1]]), node("b", true));
+    const e = deleteNode(noEdits, loaded, "x");
+    expect(e.pending.get("x")?.kind).toBe("deleted");
+    expect(e.base.get("x")?.id).toBe("x");
+    expect(e.pending.has("a")).toBe(false);
+    const v = editView(e, loaded);
+    expect(v.status.get("x")).toBe("deleted");
+    expect(v.status.get(d("a", "x"))).toBe("deleted");
+    expect(v.status.get(d("x", "b"))).toBe("deleted");
+    expect(v.status.has("a")).toBe(false);
+    expect(v.nodes.find((n) => n.id === "x")?.loaded).toBe(true);
+  });
+
+  test("of a new record drops it", () => {
+    const e = deleteNode(addNode(noEdits, loadedOf(), "n", false, {}), loadedOf(), "n");
+    expect(e.pending.size).toBe(0);
+  });
+});
+
+test("revert drops only that record's own pending entry", () => {
+  const loaded = loadedOf(node("a", true));
+  let e: Edits = addNode(noEdits, loaded, "n", true, {});
+  e = addEdge(e, loaded, "a", "n", 1);
+  e = revert(e, "n");
+  expect(e.pending.has("n")).toBe(false);
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([["n", 1]]);
+  const v = editView(e, loaded);
+  expect(v.nodes.find((x) => x.id === "n")).toMatchObject({ loaded: false });
+  expect(v.edges.map((x) => x.id)).toEqual([d("a", "n")]);
+});
+
+test("revert of a changed record drops its base too", () => {
+  const loaded = loadedOf(node("a", true));
+  const e = revert(setMetadata(noEdits, loaded, "a", { k: "v" }), "a");
+  expect(e.pending.size).toBe(0);
+  expect(e.base.size).toBe(0);
+});
+
+test("pendingCount counts records, not edges", () => {
+  const loaded = loadedOf(node("a", true), node("b", true), node("c", true));
+  let e = addEdge(noEdits, loaded, "a", "b", 1);
+  e = addEdge(e, loaded, "a", "c", 1);
+  expect(pendingCount(e)).toBe(1);
+  e = addNode(e, loaded, "n", true, {});
+  expect(pendingCount(e)).toBe(2);
+});
+
+test("currentRecords applies pending and keeps deleted ones", () => {
+  const loaded = loadedOf(node("a", true), node("b", true));
+  let e = setMetadata(noEdits, loaded, "a", { k: "v" });
+  e = deleteNode(e, loaded, "b");
+  e = addNode(e, loaded, "n", true, {});
+  const rs = currentRecords(e, loaded);
+  expect(rs.map((r) => r.id)).toEqual(["a", "b", "n"]);
+  expect(rs[0].metadata).toEqual({ k: "v" });
+});
+
+test("editView marks new, changed and deleted nodes and edges", () => {
+  const loaded = loadedOf(
+    node("a", true, [["b", 1], ["c", 1]]),
+    node("b", true),
+    node("c", true),
+    node("z", true, [["a", 1]]),
+  );
+  let e = addNode(noEdits, loaded, "n", true, {});
+  e = addEdge(e, loaded, "n", "a", 1);
+  e = setEdgeWeight(e, loaded, d("a", "b"), 9);
+  e = addEdge(e, loaded, "a", "n", 1);
+  e = deleteNode(e, loaded, "z");
+  const s = editView(e, loaded).status;
+  expect(s.get("n")).toBe("new");
+  expect(s.get(d("n", "a"))).toBe("new");
+  expect(s.get("a")).toBe("changed");
+  expect(s.get(d("a", "b"))).toBe("changed");
+  expect(s.get(d("a", "n"))).toBe("new");
+  expect(s.has(d("a", "c"))).toBe(false);
+  expect(s.get("z")).toBe("deleted");
+  expect(s.get(d("z", "a"))).toBe("deleted");
+  expect(s.has("b")).toBe(false);
+  expect(s.has("c")).toBe(false);
+});
+
+test("serverMarks is carried through", () => {
+  const marks = new Map([["q", "deleted on server" as const]]);
+  const e = setMetadata({ ...noEdits, serverMarks: marks }, loadedOf(node("a", true)), "a", {});
+  expect(e.serverMarks).toBe(marks);
+});
