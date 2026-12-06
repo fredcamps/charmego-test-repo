@@ -68,6 +68,15 @@ test("a DATABASE_CREATED catalog event refreshes the list", async () => {
   expect(CatalogKind.DATABASE_CREATED).toBe(3);
 });
 
+test("a DATABASE_RENAMED catalog event refreshes the list", async () => {
+  let names = ["shop"];
+  await renderList({}, admin, () => names);
+  await screen.findByText("shop");
+  names = ["store2"];
+  FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_DATABASE_RENAMED", database: "shop", newName: "store2" });
+  expect(await screen.findByText("store2")).toBeInTheDocument();
+});
+
 test("ACCESS_CHANGED reloads too", async () => {
   let names = ["shop", "crm"];
   await renderList({}, alice, () => names);

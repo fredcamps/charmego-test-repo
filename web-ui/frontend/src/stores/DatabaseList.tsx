@@ -12,6 +12,7 @@ type Pending = { kind: "database"; database: string } | { kind: "store"; databas
 const RELOAD_ON = new Set([
   CatalogKind.DATABASE_CREATED,
   CatalogKind.DATABASE_DROPPED,
+  CatalogKind.DATABASE_RENAMED,
   CatalogKind.STORE_CREATED,
   CatalogKind.STORE_DROPPED,
   CatalogKind.ACCESS_CHANGED,
