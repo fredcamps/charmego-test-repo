@@ -18,8 +18,11 @@ import { MetadataFields } from "./RecordPanel";
 
 export type Selection = { kind: "node"; id: string } | { kind: "edge"; id: string } | null;
 
-/** Checks that an edge target exists: null when it does, else the message to show. */
-export type TargetCheck = (id: string) => string | null | Promise<string | null>;
+/**
+ * Checks that an edge target exists, then calls then; fail gets the message when it does not.
+ * Neither is called when the edits were discarded meanwhile.
+ */
+export type WithTarget = (id: string, then: () => void, fail: (message: string) => void) => void;
 
 type Props = {
   selection: Selection;
@@ -42,7 +45,7 @@ type Props = {
   onPickTarget: (edgeId: string | null) => void;
   /** The edge whose target is being picked, or null. */
   picking: string | null;
-  checkTarget: TargetCheck;
+  withTarget: WithTarget;
 };
 
 /** The ID edgesOf gives the edge that `from` lists to `to`. */
@@ -62,13 +65,6 @@ export function rewire(e: Edits, loaded: Map<string, Rec>, edgeId: string, to: s
   }
   const edits = retargetEdge(e, loaded, edgeId, to);
   return { edits, edgeId: edgeIdFor(currentRecords(edits, loaded), owner, to) };
-}
-
-/** Runs a check that may be synchronous, then calls done with its result. */
-function check(fn: TargetCheck, id: string, done: (err: string | null) => void) {
-  const r = fn(id);
-  if (r instanceof Promise) void r.then(done);
-  else done(r);
 }
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -254,14 +250,14 @@ function TargetField({
   label,
   button,
   target,
-  checkTarget,
+  withTarget,
   setError,
   onTarget,
 }: {
   label: string;
   button: string;
   target: string;
-  checkTarget: TargetCheck;
+  withTarget: WithTarget;
   setError: (m: string | null) => void;
   onTarget: (to: string) => void;
 }) {
@@ -271,7 +267,7 @@ function TargetField({
     e.preventDefault();
     const to = text.trim();
     if (to === "" || to === target) return;
-    check(checkTarget, to, (err) => (err === null ? onTarget(to) : setError(err)));
+    withTarget(to, () => onTarget(to), setError);
   };
   return (
     <form className="inline-form" onSubmit={submit}>
@@ -307,7 +303,7 @@ function OutgoingEdge(p: Inner & { rec: Rec; index: number; to: string; weight: 
         label={`Edge ${n} target`}
         button={`Rewire edge ${n}`}
         target={p.to}
-        checkTarget={p.checkTarget}
+        withTarget={p.withTarget}
         setError={p.setError}
         onTarget={(to) => p.onUpdate((e, loaded) => retarget(e, loaded, to))}
       />
@@ -344,7 +340,7 @@ function EdgeInspector(p: Inner & { records: Rec[] }) {
         label="Target"
         button="Rewire"
         target={other}
-        checkTarget={p.checkTarget}
+        withTarget={p.withTarget}
         setError={p.setError}
         onTarget={(to) =>
           // The rewired edge has a new ID, which the inspector follows.

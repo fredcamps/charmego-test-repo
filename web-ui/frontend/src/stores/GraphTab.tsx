@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useBlocker } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
 import { type Change, QueryService, type Record as Rec, type StoreInfo } from "../gen/charmego/v1/charmego_pb";
 import { applyChanges } from "../lib/graph";
@@ -36,6 +37,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
   const recordsRef = useRef(records);
   recordsRef.current = records;
 
+  // Loads the first page; true when it is shown.
   const loadFirst = useCallback(async () => {
     const mine = ++seq.current;
     try {
@@ -43,13 +45,15 @@ export function GraphTab({ database, store, info }: { database: string; store: s
         rpc(QueryService.method.list, { store: ref, pageSize: FIRST_PAGE, pageToken: "" }),
         rpc(QueryService.method.count, { store: ref }),
       ]);
-      if (mine !== seq.current) return;
+      if (mine !== seq.current) return false;
       setRecords(new Map(list.records.map((r) => [r.id, r])));
       setNext(list.nextPageToken);
       setTotal(Number(count.count));
       setError(null);
+      return true;
     } catch (err) {
       if (mine === seq.current) setError(errorText(err));
+      return false;
     }
   }, [ref]);
 
@@ -114,6 +118,11 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     });
   };
 
+  const ed = useGraphEditor({ ref, schema, records, setRecords, onError: setError });
+
+  // Pending changes survive live updates. A ready reloads the loaded records, then checks the
+  // touched ones; a change to a record with a pending change marks it and only updates the
+  // loaded copy, which pending shows over.
   useLiveEvents((batch) => {
     const changes: Change[] = [];
     let ready = false;
@@ -121,16 +130,32 @@ export function GraphTab({ database, store, info }: { database: string; store: s
       if (ev.type === "ready") ready = true;
       else if (ev.type === "change" && ev.change.store === store) changes.push(ev.change);
     }
-    if (ready) void loadFirst();
-    else if (changes.length > 0 && liveRef.current) {
-      const r = applyChanges(recordsRef.current, changes, MAX_NODES);
-      recordsRef.current = r.records;
-      setRecords(r.records);
-      if (r.touched.length > 0) setFlash(r.touched);
+    if (ready) {
+      void loadFirst().then((shown) => (shown ? ed.recheck() : undefined));
+      return;
     }
+    if (changes.length === 0) return;
+    ed.markChanges(changes);
+    if (!liveRef.current) return;
+    const r = applyChanges(recordsRef.current, changes, MAX_NODES);
+    recordsRef.current = r.records;
+    setRecords(r.records);
+    const touched = r.touched.filter((id) => !ed.edits.pending.has(id));
+    if (touched.length > 0) setFlash(touched);
   });
 
-  const ed = useGraphEditor({ ref, schema, records, setRecords, onError: setError });
+  // Unsaved changes: leaving the page asks first, and closing the browser tab warns.
+  const unsaved = ed.count > 0;
+  const blocker = useBlocker(({ currentLocation, nextLocation }) => unsaved && currentLocation.pathname !== nextLocation.pathname);
+  useEffect(() => {
+    if (!unsaved) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [unsaved]);
   const graph = ed.graph;
   const inspected = ed.inspected;
   const highlight = useMemo(() => ({ nodes: matches, edges: [] as string[] }), [matches]);
@@ -145,6 +170,17 @@ export function GraphTab({ database, store, info }: { database: string; store: s
 
   return (
     <div className="graph">
+      {blocker.state === "blocked" && (
+        <div className="confirm" role="alert">
+          <span>You have unsaved graph changes. Leave and lose them?</span>
+          <button type="button" onClick={() => blocker.proceed()}>
+            Leave
+          </button>
+          <button type="button" onClick={() => blocker.reset()}>
+            Stay
+          </button>
+        </div>
+      )}
       {error && (
         <p className="error" role="alert">
           {error}
@@ -186,6 +222,15 @@ export function GraphTab({ database, store, info }: { database: string; store: s
         <ul className="error graph-problems">
           {ed.problems.map((m) => (
             <li key={m}>{m}</li>
+          ))}
+        </ul>
+      )}
+      {ed.edits.serverMarks.size > 0 && (
+        <ul className="error graph-problems">
+          {[...ed.edits.serverMarks].map(([id, mark]) => (
+            <li key={id}>
+              {id}: {mark}
+            </li>
           ))}
         </ul>
       )}
@@ -278,7 +323,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
             onDelete={ed.deleteSelection}
             onPickTarget={ed.setPicking}
             picking={ed.picking}
-            checkTarget={ed.checkTarget}
+            withTarget={ed.withTarget}
           />
           {inspected && <button onClick={() => void expand(inspected)}>Expand</button>}
         </aside>

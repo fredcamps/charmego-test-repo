@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, errorText, rpc } from "../api/rpc";
-import { QueryService, type Record as Rec, type Schema } from "../gen/charmego/v1/charmego_pb";
+import { type Change, ChangeKind, QueryService, type Record as Rec, type Schema } from "../gen/charmego/v1/charmego_pb";
 import {
   addEdge,
   addNode,
@@ -8,12 +8,14 @@ import {
   deleteNode,
   type Edits,
   editView,
+  markOnServer,
   noEdits,
   pendingCount,
   removeEdge,
   revert,
+  type ServerMark,
 } from "../lib/graphEdit";
-import { fetchRecords, SaveError, saveEdits, type StoreRef } from "../lib/graphSave";
+import { conflicts, fetchRecords, SaveError, saveEdits, type StoreRef } from "../lib/graphSave";
 import { draftOf, schemaProblems } from "../lib/record";
 import { edgeIdFor, rewire, type Selection } from "./GraphInspector";
 
@@ -61,6 +63,8 @@ export function useGraphEditor({
   const recordsRef = useRef(records);
   recordsRef.current = records;
   const savingRef = useRef(false);
+  // Bumped by Discard and by a store change: work started before (a save, a target Get) is dropped.
+  const gen = useRef(0);
 
   const graph = useMemo(() => editView(edits, records), [edits, records]);
   const count = pendingCount(edits);
@@ -137,9 +141,15 @@ export function useGraphEditor({
       (err) => (err instanceof ApiError && err.code === "NOT_FOUND" ? `No record ${id}` : errorText(err)),
     );
   };
-  const withTarget = (id: string, then: () => void) => {
+  // Runs then once the target is confirmed, unless a Discard or a store change came first; fail shows a refusal.
+  const withTarget = (id: string, then: () => void, fail: (m: string) => void = setEditError) => {
+    const mine = gen.current;
     const r = checkTarget(id);
-    const done = (err: string | null) => (err === null ? then() : setEditError(err));
+    const done = (err: string | null) => {
+      if (mine !== gen.current) return;
+      if (err === null) then();
+      else fail(err);
+    };
     if (r instanceof Promise) void r.then(done);
     else done(r);
   };
@@ -212,6 +222,8 @@ export function useGraphEditor({
   };
 
   const discard = () => {
+    gen.current++;
+    editsRef.current = noEdits;
     setEdits(noEdits);
     setPositions(new Map());
     setConfirmDiscard(false);
@@ -222,6 +234,7 @@ export function useGraphEditor({
   };
 
   const save = async () => {
+    const mine = gen.current;
     savingRef.current = true;
     setSaving(true);
     setConnectFrom(null);
@@ -231,6 +244,8 @@ export function useGraphEditor({
     try {
       const sent = edits;
       const { saved, deleted } = await saveEdits(ref, sent);
+      // Another store is shown now: its canvas and save state are not this save's.
+      if (mine !== gen.current) return;
       // Show what was saved at once, then re-read it: the server normalizes metadata.
       setRecords((m) => {
         const n = new Map(m);
@@ -238,11 +253,13 @@ export function useGraphEditor({
         for (const id of deleted) n.delete(id);
         return n;
       });
+      editsRef.current = noEdits;
       setEdits(noEdits);
       setPositions(new Map());
       setConfirmDiscard(false);
       try {
         const got = await fetchRecords(ref, saved);
+        if (mine !== gen.current) return;
         setRecords((m) => {
           const n = new Map(m);
           for (const [id, r] of got) {
@@ -252,14 +269,70 @@ export function useGraphEditor({
           return n;
         });
       } catch (err) {
-        onError(errorText(err));
+        if (mine === gen.current) onError(errorText(err));
       }
     } catch (err) {
-      setSaveError(err instanceof SaveError ? err.message : errorText(err));
+      if (mine === gen.current) setSaveError(err instanceof SaveError ? err.message : errorText(err));
     } finally {
-      savingRef.current = false;
-      setSaving(false);
+      if (mine === gen.current) {
+        savingRef.current = false;
+        setSaving(false);
+      }
     }
+  };
+
+  const setMarks = (marks: [string, ServerMark | null][]) => {
+    const next = markOnServer(editsRef.current, marks);
+    if (next === editsRef.current) return;
+    editsRef.current = next;
+    setEdits(next);
+  };
+
+  // Live changes to records with a pending change mark them; the caller applies the changes.
+  // While a save runs they are its own writes (or its check fails and names the record).
+  const markChanges = (changes: Change[]) => {
+    if (savingRef.current) return;
+    const e = editsRef.current;
+    const marks: [string, ServerMark][] = [];
+    for (const c of changes) {
+      if (c.kind === ChangeKind.DELETE) {
+        if (e.base.has(c.id)) marks.push([c.id, "deleted on server"]);
+      } else if (c.record && e.pending.has(c.record.id)) marks.push([c.record.id, "changed on server"]);
+    }
+    setMarks(marks);
+  };
+
+  // After a reload: re-reads every touched loaded record, puts the server's state in the loaded
+  // records (pending still shows over it) and marks those that differ from their base.
+  const recheck = async () => {
+    const mine = gen.current;
+    const e = editsRef.current;
+    const ids = [...e.pending].flatMap(([id, p]) => (p.kind === "new" ? [] : [id]));
+    if (ids.length === 0) return;
+    let got: Map<string, Rec | null>;
+    try {
+      got = await fetchRecords(ref, ids);
+    } catch (err) {
+      if (mine === gen.current) onError(errorText(err));
+      return;
+    }
+    if (mine !== gen.current) return;
+    setRecords((m) => {
+      const n = new Map(m);
+      for (const [id, r] of got) {
+        if (r) n.set(id, r);
+        else n.delete(id);
+      }
+      return n;
+    });
+    const differ = new Set(conflicts(e, got));
+    // Only records still touched from the same base; a reverted or saved one is left alone.
+    const now = editsRef.current;
+    setMarks(
+      ids
+        .filter((id) => now.base.get(id) === e.base.get(id) && now.pending.has(id))
+        .map((id) => [id, !differ.has(id) ? null : got.get(id) ? "changed on server" : "deleted on server"]),
+    );
   };
 
   // The inspected element, while it is still on the canvas.
@@ -275,8 +348,12 @@ export function useGraphEditor({
           : null;
   const inspected = shown?.kind === "node" ? (edits.pending.get(shown.id)?.record ?? records.get(shown.id)) : undefined;
 
-  // Another store starts with no edits.
+  // Another store starts with no edits, and nothing started on the previous one lands here.
   useEffect(() => {
+    gen.current++;
+    savingRef.current = false;
+    setSaving(false);
+    editsRef.current = noEdits;
     setEdits(noEdits);
     setPositions(new Map());
     setSelection(null);
@@ -321,6 +398,8 @@ export function useGraphEditor({
     edit,
     update,
     revert: (id: string) => edit(revert(edits, id)),
-    checkTarget,
+    withTarget,
+    markChanges,
+    recheck,
   };
 }

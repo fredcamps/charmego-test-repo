@@ -1,10 +1,14 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { createMemoryRouter, RouterProvider, useParams } from "react-router-dom";
+import { routes as appRoutes } from "../App";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { LiveProvider } from "../live/live";
 import { SessionProvider } from "../session/session";
 import { apiError, FakeEventSource, installFakeBackend, type FakeBackend, type Route as FakeRoute } from "../test/fakeBackend";
+import { create } from "@bufbuild/protobuf";
+import { StoreInfoSchema, Engine } from "../gen/charmego/v1/charmego_pb";
+import { GraphTab } from "./GraphTab";
 import type { GraphViewProps } from "./GraphView";
 import { StorePage } from "./StorePage";
 
@@ -34,6 +38,9 @@ const rec = (id: string, to: string[] = [], metadata: Record<string, string> = {
 });
 const calls = (route: string) => fake.calls.filter((c) => c.route === route);
 const props = () => view.props!;
+const change = (kind: string, record: unknown, id = "") => ({ store: "g", kind, record, id, batchId: "1", timeUnixMs: "0" });
+const emit = (name: string, data?: unknown) => act(() => FakeEventSource.instances[0].emit(name, data));
+let router: ReturnType<typeof createMemoryRouter>;
 
 async function renderEditor(
   routes: Record<string, FakeRoute>,
@@ -49,16 +56,15 @@ async function renderEditor(
     "QueryService/Count": () => ({ count: "2" }),
     ...routes,
   });
+  router = createMemoryRouter([{ path: "/db/:database/:store/:tab?", element: <StorePage /> }], {
+    initialEntries: ["/db/shop/g/graph"],
+  });
   render(
-    <MemoryRouter initialEntries={["/db/shop/g/graph"]}>
-      <SessionProvider>
-        <LiveProvider>
-          <Routes>
-            <Route path="/db/:database/:store/:tab?" element={<StorePage />} />
-          </Routes>
-        </LiveProvider>
-      </SessionProvider>
-    </MemoryRouter>,
+    <SessionProvider>
+      <LiveProvider>
+        <RouterProvider router={router} />
+      </LiveProvider>
+    </SessionProvider>,
   );
   await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
   await screen.findByText(/^\d+ of \d+ nodes$/);
@@ -304,4 +310,250 @@ test("Save is disabled with no pending changes; a used key is refused inline", a
   await addNodeAt(user, "a");
   expect(screen.getByText("Key a is already used")).toBeInTheDocument();
   expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
+});
+
+const ids = (route: string) => calls(route).map((c) => (c.body as { id: string }).id);
+const label = (id: string) => props().nodes.find((n) => n.id === id)?.label;
+const edgeList = () => props().edges.map((e) => `${e.source}>${e.target}`);
+const settle = () => act(() => new Promise((r) => setTimeout(r, 30)));
+
+async function connect(user: ReturnType<typeof userEvent.setup>, from: string, to: string) {
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+  act(() => props().onSelect(from));
+  act(() => props().onSelect(to));
+}
+
+test("live change to an untouched record is applied", async () => {
+  await renderEditor({});
+  emit("change", change("CHANGE_KIND_UPDATE", rec("b", ["a"], { name: "B2" })));
+  await waitFor(() => expect(label("b")).toBe("B2"));
+  expect(edgeList()).toEqual(["b>a"]);
+  expect(props().flash).toEqual(["b"]);
+  expect(screen.queryByText(/on server/)).not.toBeInTheDocument();
+});
+
+test('live change to a touched record is not applied and marks it "changed on server"', async () => {
+  const user = await renderEditor({});
+  await connect(user, "a", "b");
+  await screen.findByText("1 unsaved change");
+  emit("change", change("CHANGE_KIND_UPDATE", rec("a", [], { name: "A2" })));
+  expect(await screen.findByText("a: changed on server")).toBeInTheDocument();
+  expect(label("a")).toBe("a");
+  expect(edgeList()).toEqual(["a>b"]);
+  expect(props().flash ?? []).not.toContain("a");
+  expect(within(inspector()).getByText("changed, changed on server")).toBeInTheDocument();
+  // Revert drops the change and the mark; the server's record shows.
+  await user.click(within(inspector()).getByRole("button", { name: "Revert" }));
+  expect(screen.queryByText(/on server/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
+  expect(label("a")).toBe("A2");
+  expect(edgeList()).toEqual([]);
+});
+
+test('a live delete of a touched record marks it "deleted on server"', async () => {
+  await renderEditor({});
+  act(() => props().onSelect("a"));
+  act(() => props().onDeleteKey!());
+  await screen.findByText("1 unsaved change");
+  emit("change", change("CHANGE_KIND_DELETE", undefined, "a"));
+  expect(await screen.findByText("a: deleted on server")).toBeInTheDocument();
+  expect(props().status?.get("a")).toBe("deleted");
+});
+
+test("ready reloads the base and keeps pending", async () => {
+  let listed = [rec("a"), rec("b")];
+  await renderEditor({
+    "QueryService/List": () => ({ records: listed, nextPageToken: "" }),
+    "QueryService/Count": () => ({ count: String(listed.length) }),
+    "QueryService/Get": (b) => ({ record: rec((b as { id: string }).id) }),
+  });
+  act(() => props().onSelect("a"));
+  act(() => props().onDeleteKey!());
+  await screen.findByText("1 unsaved change");
+  listed = [rec("a"), rec("b"), rec("c")];
+  emit("ready");
+  await screen.findByText("3 of 3 nodes");
+  expect(props().nodes.map((n) => n.id).sort()).toEqual(["a", "b", "c"]);
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  expect(props().status?.get("a")).toBe("deleted");
+  await waitFor(() => expect(ids("QueryService/Get")).toEqual(["a"]));
+  await settle();
+  expect(screen.queryByText(/on server/)).not.toBeInTheDocument();
+});
+
+test('a reload where a touched record differs marks it "changed on server"', async () => {
+  let listed = [rec("a"), rec("b")];
+  const user = await renderEditor({
+    "QueryService/List": () => ({ records: listed, nextPageToken: "" }),
+    "QueryService/Get": () => ({ record: rec("a", [], { name: "A2" }) }),
+  });
+  await connect(user, "a", "b");
+  await screen.findByText("1 unsaved change");
+  listed = [rec("a", [], { name: "A2" }), rec("b")];
+  emit("ready");
+  expect(await screen.findByText("a: changed on server")).toBeInTheDocument();
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  expect(edgeList()).toEqual(["a>b"]);
+});
+
+test('a reload where a changed record is gone marks it "deleted on server"', async () => {
+  let listed = [rec("a"), rec("b")];
+  const user = await renderEditor({
+    "QueryService/List": () => ({ records: listed, nextPageToken: "" }),
+    "QueryService/Get": () => apiError(404, "NOT_FOUND", "no such record"),
+  });
+  await connect(user, "a", "b");
+  await screen.findByText("1 unsaved change");
+  listed = [rec("b")];
+  emit("ready");
+  expect(await screen.findByText("a: deleted on server")).toBeInTheDocument();
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  expect(edgeList()).toEqual(["a>b"]);
+  // Saving reports the conflict.
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  expect(await screen.findByText("a changed since you loaded it; reload it or discard your change.")).toBeInTheDocument();
+});
+
+const LEAVE = "You have unsaved graph changes. Leave and lose them?";
+
+test("leaving with unsaved changes asks", async () => {
+  fake = installFakeBackend({
+    session: () => admin,
+    "DefinitionService/ListDatabases": () => ({ names: [] }),
+    "DefinitionService/DescribeStore": () => ({ store: { name: "g", engine: "ENGINE_GRAPH" }, recordCount: "2" }),
+    "QueryService/List": () => ({ records: [rec("a"), rec("b")], nextPageToken: "" }),
+    "QueryService/Count": () => ({ count: "2" }),
+  });
+  const app = createMemoryRouter(appRoutes, { initialEntries: ["/db/shop/g/graph"] });
+  render(<RouterProvider router={app} />);
+  await screen.findByText("2 of 2 nodes");
+  act(() => props().onSelect("a"));
+  act(() => props().onDeleteKey!());
+  await screen.findByText("1 unsaved change");
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("link", { name: "Records" }));
+  expect(await screen.findByText(LEAVE)).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Stay" }));
+  expect(screen.queryByText(LEAVE)).not.toBeInTheDocument();
+  expect(app.state.location.pathname).toBe("/db/shop/g/graph");
+  expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
+  await user.click(screen.getByRole("link", { name: "Records" }));
+  await user.click(await screen.findByRole("button", { name: "Leave" }));
+  await waitFor(() => expect(app.state.location.pathname).toBe("/db/shop/g/records"));
+  expect(await screen.findByText("Records", { selector: "[aria-current=page]" })).toBeInTheDocument();
+});
+
+test("leaving without unsaved changes does not ask", async () => {
+  const user = await renderEditor({});
+  await user.click(screen.getByRole("link", { name: "Records" }));
+  await waitFor(() => expect(router.state.location.pathname).toBe("/db/shop/g/records"));
+  expect(screen.queryByText(LEAVE)).not.toBeInTheDocument();
+});
+
+test("beforeunload is prevented only while changes are pending", async () => {
+  const user = await renderEditor({});
+  const unload = () => {
+    const ev = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+  expect(unload()).toBe(false);
+  act(() => props().onSelect("a"));
+  act(() => props().onDeleteKey!());
+  await screen.findByText("1 unsaved change");
+  expect(unload()).toBe(true);
+  await user.click(screen.getByRole("button", { name: "Discard" }));
+  await user.click(screen.getByRole("button", { name: "Confirm discard" }));
+  expect(unload()).toBe(false);
+});
+
+// GraphTab kept mounted across stores, as a route element that only changes its params.
+const infos = new Map<string, ReturnType<typeof storeInfo>>();
+function storeInfo(name: string) {
+  return create(StoreInfoSchema, { name, engine: Engine.GRAPH });
+}
+function Host() {
+  const { store = "" } = useParams();
+  if (!infos.has(store)) infos.set(store, storeInfo(store));
+  return <GraphTab database="shop" store={store} info={infos.get(store)!} />;
+}
+
+test("a save still running when the store changes leaves the new store alone", async () => {
+  let done!: () => void;
+  const of = (b: unknown) => (b as { store: { store: string } }).store.store;
+  fake = installFakeBackend({
+    session: () => admin,
+    "QueryService/List": (b) => ({ records: of(b) === "g" ? [rec("a"), rec("b")] : [rec("x")], nextPageToken: "" }),
+    "QueryService/Count": (b) => ({ count: of(b) === "g" ? "2" : "1" }),
+    "QueryService/Get": (b) => ({ record: rec((b as { id: string }).id) }),
+    "DataService/Batch": () => new Promise((resolve) => (done = () => resolve({}))),
+  });
+  const host = createMemoryRouter([{ path: "/s/:store", element: <Host /> }], { initialEntries: ["/s/g"] });
+  render(
+    <SessionProvider>
+      <LiveProvider>
+        <RouterProvider router={host} />
+      </LiveProvider>
+    </SessionProvider>,
+  );
+  await screen.findByText("2 of 2 nodes");
+  const user = userEvent.setup();
+  await addNodeAt(user, "n1");
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await screen.findByText(/Editing is paused/);
+  await waitFor(() => expect(calls("DataService/Batch")).toHaveLength(1));
+  await act(async () => void host.navigate("/s/h"));
+  await user.click(await screen.findByRole("button", { name: "Leave" }));
+  await screen.findByText("1 of 1 nodes");
+  expect(screen.queryByText(/Editing is paused/)).not.toBeInTheDocument();
+  await act(async () => done());
+  await settle();
+  expect(props().nodes.map((n) => n.id)).toEqual(["x"]);
+  expect(ids("QueryService/Get")).toEqual([]);
+  expect(screen.queryByText(/Editing is paused/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+test("a typed rewire whose Get is still pending is dropped by Discard", async () => {
+  let found!: () => void;
+  const user = await renderEditor({
+    "QueryService/List": () => ({ records: [rec("a", ["b"]), rec("b")], nextPageToken: "" }),
+    "QueryService/Get": () => new Promise((resolve) => (found = () => resolve({ record: rec("zz") }))),
+  });
+  act(() => props().onTapEdge!("d\u0000a\u0000b"));
+  const weight = within(inspector()).getByLabelText("Weight");
+  await user.clear(weight);
+  await user.type(weight, "5");
+  await screen.findByText("1 unsaved change");
+  const target = within(inspector()).getByLabelText("Target");
+  await user.clear(target);
+  await user.type(target, "zz");
+  await user.click(within(inspector()).getByRole("button", { name: "Rewire" }));
+  await waitFor(() => expect(calls("QueryService/Get")).toHaveLength(1));
+  await user.click(screen.getByRole("button", { name: "Discard" }));
+  await user.click(screen.getByRole("button", { name: "Confirm discard" }));
+  await act(async () => found());
+  await settle();
+  expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
+  expect(props().edges).toEqual([expect.objectContaining({ source: "a", target: "b", weight: 1 })]);
+});
+
+test("a connect whose Get is still pending is dropped by Discard", async () => {
+  let found!: () => void;
+  const user = await renderEditor({
+    "QueryService/List": () => ({ records: [rec("a", ["z"]), rec("b")], nextPageToken: "" }),
+    "QueryService/Get": () => new Promise((resolve) => (found = () => resolve({ record: rec("z") }))),
+  });
+  act(() => props().onSelect("b"));
+  act(() => props().onDeleteKey!());
+  await screen.findByText("1 unsaved change");
+  await connect(user, "a", "z");
+  await waitFor(() => expect(calls("QueryService/Get")).toHaveLength(1));
+  await user.click(screen.getByRole("button", { name: "Discard" }));
+  await user.click(screen.getByRole("button", { name: "Confirm discard" }));
+  await act(async () => found());
+  await settle();
+  expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
+  expect(edgeList()).toEqual(["a>z"]);
 });

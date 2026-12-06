@@ -1,11 +1,11 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState, type FormEvent } from "react";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from "react-router-dom";
 import { afterEach, expect, test } from "vitest";
 import { errorText, rpc } from "../api/rpc";
 import { DefinitionService } from "../gen/charmego/v1/charmego_pb";
-import { AppProviders, AppRoutes, RequireSession } from "../App";
+import { AppProviders, RequireSession, routes } from "../App";
 import { Layout } from "../pages/Layout";
 import { LoginPage } from "../pages/LoginPage";
 import { apiError, FakeEventSource, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
@@ -17,13 +17,7 @@ const admin = { username: "admin", superuser: true, expiresAt: 1796475433 };
 const alice = { username: "alice", superuser: false, expiresAt: 1796475433 };
 
 function renderApp(path = "/") {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <AppProviders>
-        <AppRoutes />
-      </AppProviders>
-    </MemoryRouter>,
-  );
+  return render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [path] })} />);
 }
 
 async function logIn(username: string, password: string) {

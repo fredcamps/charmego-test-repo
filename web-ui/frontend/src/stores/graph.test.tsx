@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { LiveProvider } from "../live/live";
 import { SessionProvider } from "../session/session";
@@ -108,16 +108,16 @@ async function renderGraph(routes: Parameters<typeof installFakeBackend>[0]) {
     "DefinitionService/DescribeStore": () => ({ store: { name: "g", engine: "ENGINE_GRAPH" }, recordCount: "3" }),
     ...routes,
   });
+  // The Graph tab blocks leaving with unsaved changes, which needs a data router.
+  const router = createMemoryRouter([{ path: "/db/:database/:store/:tab?", element: <StorePage /> }], {
+    initialEntries: ["/db/shop/g/graph"],
+  });
   render(
-    <MemoryRouter initialEntries={["/db/shop/g/graph"]}>
-      <SessionProvider>
-        <LiveProvider>
-          <Routes>
-            <Route path="/db/:database/:store/:tab?" element={<StorePage />} />
-          </Routes>
-        </LiveProvider>
-      </SessionProvider>
-    </MemoryRouter>,
+    <SessionProvider>
+      <LiveProvider>
+        <RouterProvider router={router} />
+      </LiveProvider>
+    </SessionProvider>,
   );
   await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
   return userEvent.setup();

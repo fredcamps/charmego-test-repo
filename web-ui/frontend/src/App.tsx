@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from "react-router-dom";
+import { createBrowserRouter, Navigate, Outlet, RouterProvider, useLocation, type RouteObject } from "react-router-dom";
 import { LiveProvider } from "./live/live";
 import { DashboardPage } from "./pages/DashboardPage";
 import { Layout } from "./pages/Layout";
@@ -26,30 +26,44 @@ export function AppProviders({ children }: { children: ReactNode }) {
   );
 }
 
-export function AppRoutes() {
+/** The providers, under the router so they and every page can use it. */
+function Root() {
   return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route element={<RequireSession />}>
-        <Route element={<Layout />}>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/db/:database/:store/:tab?" element={<StorePage />} />
-          <Route path="/databases" element={<DatabasesPage />} />
-          <Route path="/databases/:name" element={<DatabasePage />} />
-          <Route path="/users" element={<UsersPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Route>
-      </Route>
-    </Routes>
+    <AppProviders>
+      <Outlet />
+    </AppProviders>
   );
 }
 
+export const routes: RouteObject[] = [
+  {
+    element: <Root />,
+    children: [
+      { path: "/login", element: <LoginPage /> },
+      {
+        element: <RequireSession />,
+        children: [
+          {
+            element: <Layout />,
+            children: [
+              { path: "/", element: <DashboardPage /> },
+              { path: "/db/:database/:store/:tab?", element: <StorePage /> },
+              { path: "/databases", element: <DatabasesPage /> },
+              { path: "/databases/:name", element: <DatabasePage /> },
+              { path: "/users", element: <UsersPage /> },
+              { path: "*", element: <Navigate to="/" replace /> },
+            ],
+          },
+        ],
+      },
+    ],
+  },
+];
+
+// One router for the page, made on first render (a data router, so pages can block leaving).
+let router: ReturnType<typeof createBrowserRouter> | null = null;
+
 export default function App() {
-  return (
-    <BrowserRouter>
-      <AppProviders>
-        <AppRoutes />
-      </AppProviders>
-    </BrowserRouter>
-  );
+  router ??= createBrowserRouter(routes);
+  return <RouterProvider router={router} />;
 }

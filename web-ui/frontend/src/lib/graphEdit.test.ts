@@ -8,6 +8,7 @@ import {
   deleteNode,
   editView,
   listingRecord,
+  markOnServer,
   noEdits,
   pendingCount,
   removeEdge,
@@ -302,6 +303,22 @@ test("revert of a changed record drops its base too", () => {
   const e = revert(setMetadata(noEdits, loaded, "a", { k: "v" }), "a");
   expect(e.pending.size).toBe(0);
   expect(e.base.size).toBe(0);
+});
+
+test("markOnServer sets and clears marks of pending records only; revert clears the mark", () => {
+  const loaded = loadedOf(node("a", true), node("b", true));
+  let e = setMetadata(noEdits, loaded, "a", { k: "v" });
+  e = markOnServer(e, [
+    ["a", "changed on server"],
+    ["b", "deleted on server"],
+  ]);
+  expect([...e.serverMarks]).toEqual([["a", "changed on server"]]);
+  expect(markOnServer(e, [["a", "changed on server"]])).toBe(e);
+  expect(markOnServer(e, [["a", null]]).serverMarks.size).toBe(0);
+  expect(noEdits.serverMarks.size).toBe(0);
+  const r = revert(e, "a");
+  expect(r.serverMarks.size).toBe(0);
+  expect(e.serverMarks.size).toBe(1);
 });
 
 test("pendingCount counts records, not edges", () => {

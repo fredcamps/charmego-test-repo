@@ -9,11 +9,14 @@ import { buildGraph, edgesOf, type GraphEdge, type GraphNode } from "./graph";
 
 export type PendingKind = "new" | "changed" | "deleted";
 
+export type ServerMark = "changed on server" | "deleted on server";
+
 export type Edits = {
   pending: Map<string, { kind: PendingKind; record: Rec }>;
   /** For each touched loaded record, its state when first touched. New records have no entry. */
   base: Map<string, Rec>;
-  serverMarks: Map<string, "changed on server" | "deleted on server">;
+  /** Pending records the server changed or deleted since they were touched. */
+  serverMarks: Map<string, ServerMark>;
 };
 
 export const noEdits: Edits = { pending: new Map(), base: new Map(), serverMarks: new Map() };
@@ -198,14 +201,29 @@ export function deleteNode(e: Edits, loaded: Map<string, Rec>, id: string): Edit
   return { ...e, pending, base: withBase(e.base, loaded, id, p?.kind) };
 }
 
-/** Drops the pending entry (and base) of id only; other records that reference it are untouched. */
+/** Drops the pending entry, base and server mark of id only; other records that reference it are untouched. */
 export function revert(e: Edits, id: string): Edits {
-  if (!e.pending.has(id) && !e.base.has(id)) return e;
+  if (!e.pending.has(id) && !e.base.has(id) && !e.serverMarks.has(id)) return e;
   const pending = new Map(e.pending);
   pending.delete(id);
   const base = new Map(e.base);
   base.delete(id);
-  return { ...e, pending, base };
+  const serverMarks = new Map(e.serverMarks);
+  serverMarks.delete(id);
+  return { pending, base, serverMarks };
+}
+
+/** Sets (or, with null, clears) the server marks of pending records; other IDs are ignored. Returns e when nothing changes. */
+export function markOnServer(e: Edits, marks: Iterable<[string, ServerMark | null]>): Edits {
+  let serverMarks: Map<string, ServerMark> | null = null;
+  for (const [id, mark] of marks) {
+    const now = (serverMarks ?? e.serverMarks).get(id);
+    if (!e.pending.has(id) || now === (mark ?? undefined)) continue;
+    serverMarks ??= new Map(e.serverMarks);
+    if (mark === null) serverMarks.delete(id);
+    else serverMarks.set(id, mark);
+  }
+  return serverMarks === null ? e : { ...e, serverMarks };
 }
 
 /**
