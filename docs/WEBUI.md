@@ -167,12 +167,16 @@ reloads does not reopen it.
 ### Databases screen
 
 `/databases` lists the databases the session can see, with the access summary
-column for superusers. `/databases/<name>` shows the database's stores (create
-and drop are open to everyone; the server enforces ADMIN and a refusal shows
-inline) and, for superusers only, the rename form, delete, and the Access
-section that grants or revokes a privilege per user. Open database and store
-pages follow a rename through the live `catalog` events and show "This database
-was deleted" with a link back to `/databases` after a delete.
+column for superusers; superusers also create and delete databases there.
+`/databases/<name>` shows the database's stores (create and drop are open to
+everyone; the server enforces ADMIN and a refusal shows inline) and, for
+superusers only, the rename form and the Access section that grants or revokes
+a privilege per user. The Access table and the summary refresh after your own
+changes and on reconnect, but not when another superuser changes a grant,
+because the server sends `ACCESS_CHANGED` only to the affected user; reload the
+page to see their changes. Open database and store pages follow a rename
+through the live `catalog` events and show "This database was deleted" with a
+link back to `/databases` after a delete.
 
 ### Static files
 

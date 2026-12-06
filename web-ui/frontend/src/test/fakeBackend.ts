@@ -7,8 +7,8 @@ export function apiError(status: number, code: string, message: string): ApiErro
   return { __apiError: true, status, code, message };
 }
 
-/** A handler gets the parsed JSON body (undefined when there is none) and returns the JSON response. Returning undefined answers 204. It may throw (for example a TypeError) to simulate a network failure. */
-export type Route = (body: unknown) => unknown | ApiErrorSpec;
+/** A handler gets the parsed JSON body (undefined when there is none) and returns the JSON response, or a Promise of it (the response waits for it). Returning undefined answers 204. It may throw (for example a TypeError) to simulate a network failure. */
+export type Route = (body: unknown) => unknown | ApiErrorSpec | Promise<unknown>;
 
 export type FakeCall = { route: string; url: string; method: string; headers: Record<string, string>; credentials: RequestCredentials | undefined; body: unknown; rawBody: string | undefined };
 
@@ -52,7 +52,7 @@ export function installFakeBackend(routes: Record<string, Route>): FakeBackend {
     if (!handler) {
       return jsonResponse(404, { code: "NOT_FOUND", message: `no fake route for ${key ?? url}` });
     }
-    const result = handler(calls[calls.length - 1].body);
+    const result = await handler(calls[calls.length - 1].body);
     if (result === undefined) return new Response(null, { status: 204 });
     if (typeof result === "object" && result !== null && (result as ApiErrorSpec).__apiError) {
       const e = result as ApiErrorSpec;

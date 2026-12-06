@@ -107,6 +107,19 @@ test("a refused drop shows PERMISSION_DENIED", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent("PERMISSION_DENIED: needs admin on shop");
 });
 
+test("a refused drop stays through a ready reload", async () => {
+  const user = await renderPage({ "DefinitionService/DropStore": () => apiError(403, "PERMISSION_DENIED", "needs admin on shop") }, alice);
+  await user.click(within(row("products")).getByRole("button", { name: "Drop" }));
+  await user.type(screen.getByLabelText("Type products to confirm"), "products");
+  await user.click(screen.getByRole("button", { name: "Drop store" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("PERMISSION_DENIED");
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  const before = calls("DefinitionService/ListStores").length;
+  FakeEventSource.instances[0].emit("ready", {});
+  await waitFor(() => expect(calls("DefinitionService/ListStores").length).toBeGreaterThan(before));
+  expect(screen.getByRole("alert")).toHaveTextContent("PERMISSION_DENIED: needs admin on shop");
+});
+
 test("a superuser renames the database", async () => {
   const user = await renderPage({ "DefinitionService/RenameDatabase": () => undefined });
   await user.type(screen.getByLabelText("New name"), "store2");
@@ -128,6 +141,8 @@ test("rename errors show inline", async () => {
 test("a non-superuser sees no rename form", async () => {
   await renderPage({}, alice);
   expect(screen.queryByLabelText("New name")).toBeNull();
+  expect(screen.queryByRole("heading", { name: "Access" })).toBeNull();
+  expect(calls("ControlService/ListUsers")).toHaveLength(0);
   expect(screen.getByRole("button", { name: "New store" })).toBeInTheDocument();
   expect(within(row("products")).getByRole("button", { name: "Drop" })).toBeInTheDocument();
 });
@@ -214,12 +229,65 @@ test("choosing none revokes", async () => {
   expect(calls("ControlService/Revoke")[0].body).toEqual({ username: "alice", database: "shop" });
 });
 
-test("a failed grant reverts the select", async () => {
-  const user = await renderPage({ "ControlService/Grant": () => apiError(500, "INTERNAL", "internal error") });
+test("a failed grant shows the server's value after the reload", async () => {
+  let users = accessUsers;
+  const user = await renderPage({
+    "ControlService/Grant": () => {
+      // Someone else gave bob read while the grant failed.
+      users = users.map((u) => (u.username === "bob" ? { ...u, grants: [{ database: "shop", privilege: "PRIVILEGE_READ" }] } : u));
+      return apiError(500, "INTERNAL", "internal error");
+    },
+    "ControlService/ListUsers": () => ({ users }),
+  });
   const bob = await accessRow("bob");
   await user.selectOptions(within(bob).getByRole("combobox"), "write");
   expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL: internal error");
-  await waitFor(() => expect(within(bob).getByRole("combobox")).toHaveValue("none"));
+  await waitFor(() => expect(within(bob).getByRole("combobox")).toHaveValue("read"));
+  expect(within(bob).getByRole("combobox")).toBeEnabled();
+});
+
+test("the select shows the pending level and is disabled while a grant is in flight", async () => {
+  let release!: () => void;
+  const held = new Promise<void>((r) => (release = r));
+  const user = await renderPage({ "ControlService/Grant": () => held.then(() => ({})) });
+  const bob = await accessRow("bob");
+  await user.selectOptions(within(bob).getByRole("combobox"), "write");
+  await waitFor(() => expect(calls("ControlService/Grant")).toHaveLength(1));
+  expect(within(bob).getByRole("combobox")).toBeDisabled();
+  expect(within(bob).getByRole("combobox")).toHaveValue("write");
+  expect(within(await accessRow("alice")).getByRole("combobox")).toBeEnabled();
+  release();
+  await waitFor(() => expect(within(bob).getByRole("combobox")).toBeEnabled());
+  expect(calls("ControlService/ListUsers")).toHaveLength(2);
+});
+
+test("a failed revoke shows its alert and the server's value", async () => {
+  const user = await renderPage({ "ControlService/Revoke": () => apiError(500, "INTERNAL", "revoke failed") });
+  const alice = await accessRow("alice");
+  await user.selectOptions(within(alice).getByRole("combobox"), "none");
+  expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL: revoke failed");
+  await waitFor(() => expect(within(alice).getByRole("combobox")).toBeEnabled());
+  expect(within(alice).getByRole("combobox")).toHaveValue("read");
+});
+
+test("a lost error survives reloads until the next choose", async () => {
+  const user = await renderPage({
+    "ControlService/Grant": (b) => ((b as { username: string }).username === "bob" ? apiError(500, "INTERNAL", "grant failed") : {}),
+  });
+  await user.selectOptions(within(await accessRow("bob")).getByRole("combobox"), "write");
+  expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL: grant failed");
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  const before = calls("ControlService/ListUsers").length;
+  FakeEventSource.instances[0].emit("ready", {});
+  FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_ACCESS_CHANGED", database: "shop" });
+  await waitFor(() => expect(calls("ControlService/ListUsers").length).toBeGreaterThan(before));
+  expect(screen.getByRole("alert")).toHaveTextContent("INTERNAL: grant failed");
+  // A successful change for another user does not clear it either.
+  const mid = calls("ControlService/ListUsers").length;
+  await user.selectOptions(within(await accessRow("alice")).getByRole("combobox"), "none");
+  await waitFor(() => expect(calls("ControlService/Revoke")).toHaveLength(1));
+  await waitFor(() => expect(calls("ControlService/ListUsers").length).toBeGreaterThan(mid));
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test("a user with a direct grant and a * grant shows the direct one in the select and the note", async () => {

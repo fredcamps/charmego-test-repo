@@ -40,7 +40,6 @@ function DatabasePageInner({ name }: { name: string }) {
       const r = await rpc(DefinitionService.method.listStores, { database: name });
       if (id !== latest.current) return;
       setStores(r.stores);
-      setError("");
     } catch (err) {
       if (id === latest.current) setError(errorText(err));
     }
@@ -64,6 +63,7 @@ function DatabasePageInner({ name }: { name: string }) {
     e.preventDefault();
     const target = newName.trim();
     if (target === "") return;
+    setError("");
     try {
       await rpc(DefinitionService.method.renameDatabase, { name, newName: target });
       navigate(`/databases/${encodeURIComponent(target)}`, { replace: true });
@@ -74,6 +74,7 @@ function DatabasePageInner({ name }: { name: string }) {
 
   async function drop(store: string) {
     setDropping(null);
+    setError("");
     try {
       await rpc(DefinitionService.method.dropStore, { store: { database: name, store } });
       await load();

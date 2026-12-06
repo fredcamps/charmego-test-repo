@@ -16,7 +16,7 @@ const RELOAD_ON = new Set([
   CatalogKind.ACCESS_CHANGED,
 ]);
 
-type Data = { databases: string[]; counts: Record<string, number>; users: User[] };
+type Data = { databases: string[]; counts: Record<string, number>; users: User[] | null };
 
 export function DatabasesPage() {
   const { session } = useSession();
@@ -33,23 +33,31 @@ export function DatabasesPage() {
     const id = ++latest.current;
     try {
       const { names } = await rpc(DefinitionService.method.listDatabases, {});
-      let storesError = "";
+      let failure = "";
       const [lists, users] = await Promise.all([
         Promise.all(
           names.map(async (database) => {
             try {
               return (await rpc(DefinitionService.method.listStores, { database })).stores.length;
             } catch (err) {
-              storesError ||= errorText(err);
+              failure ||= errorText(err);
               return 0;
             }
           }),
         ),
-        superuser ? rpc(ControlService.method.listUsers, {}).then((r) => r.users) : Promise.resolve([] as User[]),
+        superuser
+          ? rpc(ControlService.method.listUsers, {}).then(
+              (r) => r.users,
+              (err) => {
+                failure ||= errorText(err);
+                return null;
+              },
+            )
+          : Promise.resolve([] as User[]),
       ]);
       if (id !== latest.current) return;
       setData({ databases: names, counts: Object.fromEntries(names.map((n, i) => [n, lists[i]])), users });
-      setError(storesError);
+      setError(failure);
     } catch (err) {
       if (id === latest.current) setError(errorText(err));
     }
@@ -131,7 +139,7 @@ export function DatabasesPage() {
               <tr key={db}>
                 <td>{db}</td>
                 <td>{data.counts[db]}</td>
-                {superuser && <td>{accessSummary(data.users, db)}</td>}
+                {superuser && <td>{data.users ? accessSummary(data.users, db) : "—"}</td>}
                 <td>
                   <Link to={`/databases/${encodeURIComponent(db)}`}>Edit</Link>
                   {superuser && (

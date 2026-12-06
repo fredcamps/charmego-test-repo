@@ -112,3 +112,11 @@ test("errors show inline", async () => {
   await user.click(screen.getByRole("button", { name: "Create database" }));
   expect(await screen.findByRole("alert")).toHaveTextContent('ALREADY_EXISTS: database "crm"');
 });
+
+test("a failed ListUsers still renders the table with an empty Access column", async () => {
+  await renderPage({ "ControlService/ListUsers": () => apiError(500, "INTERNAL", "users unavailable") });
+  expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL: users unavailable");
+  expect(within(row("shop")).getByText("2")).toBeInTheDocument();
+  expect(within(row("shop")).getAllByText("—")).toHaveLength(1);
+  expect(within(row("crm")).getByText("0")).toBeInTheDocument();
+});

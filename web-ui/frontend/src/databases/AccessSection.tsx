@@ -23,6 +23,7 @@ const PRIVILEGES: Record<Exclude<Level, "none">, Privilege> = {
 export function AccessSection({ database }: { database: string }) {
   const [users, setUsers] = useState<User[] | null>(null);
   const [error, setError] = useState("");
+  const [pending, setPending] = useState<Record<string, Level>>({});
   const latest = useRef(0);
 
   const load = useCallback(async () => {
@@ -31,7 +32,6 @@ export function AccessSection({ database }: { database: string }) {
       const r = await rpc(ControlService.method.listUsers, {});
       if (id !== latest.current) return;
       setUsers(r.users);
-      setError("");
     } catch (err) {
       if (id === latest.current) setError(errorText(err));
     }
@@ -58,6 +58,7 @@ export function AccessSection({ database }: { database: string }) {
 
   async function choose(username: string, level: Level) {
     setError("");
+    setPending((p) => ({ ...p, [username]: level }));
     let failure = "";
     try {
       if (level === "none")
@@ -71,6 +72,7 @@ export function AccessSection({ database }: { database: string }) {
       failure = errorText(err);
     }
     await load();
+    setPending(({ [username]: _done, ...rest }) => rest);
     if (failure) setError(failure);
   }
 
@@ -104,7 +106,8 @@ export function AccessSection({ database }: { database: string }) {
                       <>
                         <select
                           aria-label={`Privilege for ${u.username}`}
-                          value={levelOf(direct)}
+                          value={pending[u.username] ?? levelOf(direct)}
+                          disabled={u.username in pending}
                           onChange={(e) =>
                             void choose(u.username, e.target.value as Level)
                           }
