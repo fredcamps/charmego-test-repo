@@ -1,7 +1,7 @@
 import { create } from "@bufbuild/protobuf";
 import { expect, test } from "vitest";
 import { FieldType, SchemaSchema } from "../gen/charmego/v1/charmego_pb";
-import { buildSchema, describeSchema, draftFromSchema, emptyDraft, hasCommaEnumValue, type SchemaDraft } from "./schema";
+import { buildSchema, describeSchema, draftFromSchema, emptyDraft, hasUneditableEnumValue, type SchemaDraft } from "./schema";
 
 const draft = (p: Partial<SchemaDraft>): SchemaDraft => ({ ...emptyDraft, ...p });
 const field = (name: string, type = FieldType.STRING, required = false, values = "") => ({ name, type, required, values });
@@ -107,11 +107,14 @@ test("draftFromSchema round-trips through buildSchema", () => {
   });
 });
 
-test("hasCommaEnumValue detects values the editor cannot round-trip", () => {
+test("hasUneditableEnumValue detects values the editor cannot keep exactly", () => {
   const mk = (values: string[]) => create(SchemaSchema, { fields: { s: { type: FieldType.ENUM, values } } });
-  expect(hasCommaEnumValue(mk(["a,b"]))).toBe(true);
-  expect(hasCommaEnumValue(mk(["open now"]))).toBe(false);
-  expect(hasCommaEnumValue(undefined)).toBe(false);
+  expect(hasUneditableEnumValue(mk(["a,b"]))).toBe(true);
+  expect(hasUneditableEnumValue(mk(["open now"]))).toBe(false);
+  expect(hasUneditableEnumValue(mk([""]))).toBe(true);
+  expect(hasUneditableEnumValue(mk([" open"]))).toBe(true);
+  expect(hasUneditableEnumValue(mk(["open "]))).toBe(true);
+  expect(hasUneditableEnumValue(undefined)).toBe(false);
 });
 
 test("draftFromSchema of undefined is the empty draft", () => {

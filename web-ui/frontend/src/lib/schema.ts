@@ -93,10 +93,10 @@ export function describeSchema(s: Schema | undefined): string[] {
   return lines;
 }
 
-/** True when an enum value contains a comma: the editor's comma-separated values field cannot round-trip it. */
-export function hasCommaEnumValue(s: Schema | undefined): boolean {
+/** True when an enum value has a comma, is empty or has surrounding spaces: the editor's comma-separated values field would rewrite it. */
+export function hasUneditableEnumValue(s: Schema | undefined): boolean {
   if (!s) return false;
-  return Object.values(s.fields).some((f) => f.type === FieldType.ENUM && f.values.some((v) => v.includes(",")));
+  return Object.values(s.fields).some((f) => f.type === FieldType.ENUM && f.values.some((v) => v === "" || v !== v.trim() || v.includes(",")));
 }
 
 /** The inverse of buildSchema: the editor's draft for an existing schema (empty draft when there is none). */

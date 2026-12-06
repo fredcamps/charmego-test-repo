@@ -10,7 +10,7 @@ import {
   type Record as Rec,
 } from "../gen/charmego/v1/charmego_pb";
 import { graphTraits, type GraphTraits } from "../lib/graph";
-import { buildSchema, describeSchema, draftFromSchema, hasCommaEnumValue, type SchemaDraft } from "../lib/schema";
+import { buildSchema, describeSchema, draftFromSchema, hasUneditableEnumValue, type SchemaDraft } from "../lib/schema";
 import { useLiveEvents } from "../live/live";
 import { SchemaEditor } from "./SchemaEditor";
 
@@ -184,15 +184,15 @@ export function DetailsTab({
           Edit schema
         </button>
       )}
-      {draft !== null && hasCommaEnumValue(info.schema) && (
+      {draft !== null && hasUneditableEnumValue(info.schema) && (
         <>
-          <p className="muted">This schema has enum values containing commas; change it through the API.</p>
+          <p className="muted">This schema has enum values the editor cannot keep exactly (commas, empty values or surrounding spaces); change it through the API.</p>
           <button type="button" onClick={() => setDraft(null)}>
             Cancel
           </button>
         </>
       )}
-      {draft !== null && !hasCommaEnumValue(info.schema) && (
+      {draft !== null && !hasUneditableEnumValue(info.schema) && (
         <>
           <SchemaEditor value={draft} onChange={setDraft} edges={isGraph} />
           {confirming ? (
