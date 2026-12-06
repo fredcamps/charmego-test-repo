@@ -37,6 +37,8 @@ export type EventSourceFactory = (url: string) => EventSource;
 const FIRST_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
 const CONNECTING = 0;
+/** Most events held between frames; a hidden tab (no animation frames) would otherwise grow without bound. */
+const MAX_QUEUE = 5000;
 
 /** The stream URL for a scope; stats only for superusers. */
 function eventsUrl(scope: LiveScope, superuser: boolean): string {
@@ -86,6 +88,7 @@ class LiveConnection {
     this.superuser = superuser;
     if (!enabled) {
       this.health = null;
+      this.queue = [];
       this.healthListeners.forEach((fn) => fn());
     }
     this.scheduleSync();
@@ -134,6 +137,8 @@ class LiveConnection {
     const url = this.enabled ? eventsUrl(this.scope, this.superuser) : null;
     if (url === this.target) return;
     this.stop();
+    // Events of the old stream describe the old scope; only the catalog and health are scope-free.
+    this.queue = this.queue.filter((e) => e.type === "catalog" || e.type === "health");
     this.target = url;
     this.backoff = FIRST_BACKOFF_MS;
     if (url !== null) this.connect();
@@ -234,7 +239,20 @@ class LiveConnection {
   }
 
   private push(ev: LiveEvent) {
+    if (this.queue.length >= MAX_QUEUE) {
+      // Behave like a lagged reset: drop the changes, and every view reloads on ready.
+      this.queue = this.queue.filter((e) => e.type !== "change");
+      if (!this.queue.some((e) => e.type === "ready")) this.queue.push({ type: "ready" });
+      if (ev.type === "change") {
+        this.schedule();
+        return;
+      }
+    }
     this.queue.push(ev);
+    this.schedule();
+  }
+
+  private schedule() {
     if (this.frame === null) this.frame = requestAnimationFrame(() => this.flush());
   }
 
@@ -242,6 +260,7 @@ class LiveConnection {
     this.frame = null;
     const batch = this.queue;
     this.queue = [];
+    if (batch.length === 0) return;
     for (let i = batch.length - 1; i >= 0; i--) {
       const ev = batch[i];
       if (ev.type === "health") {
@@ -250,7 +269,13 @@ class LiveConnection {
         break;
       }
     }
-    this.subscribers.forEach((fn) => fn(batch));
+    for (const fn of [...this.subscribers]) {
+      try {
+        fn(batch);
+      } catch (err) {
+        console.error("live subscriber failed", err);
+      }
+    }
   }
 }
 

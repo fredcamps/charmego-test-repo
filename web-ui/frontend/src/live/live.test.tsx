@@ -273,3 +273,87 @@ test("no stream without a session", async () => {
   await act(async () => {});
   expect(FakeEventSource.instances).toHaveLength(0);
 });
+
+test("events queued for the old scope never reach the new scope's subscribers", async () => {
+  const onBatch = vi.fn();
+  const { rerender } = await renderLive({ database: "a", stats: true }, onBatch);
+  const old = latest();
+  old.emit("change", { store: "items", kind: "CHANGE_KIND_INSERT", id: "from-a" });
+  old.emit("stats", {});
+  old.emit("ready", {});
+  old.emit("catalog", { kind: "CATALOG_KIND_DATABASE_CREATED", database: "x" });
+  rerender({ database: "b" });
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
+  latest().emit("change", { store: "items", kind: "CHANGE_KIND_INSERT", id: "from-b" });
+  flushFrames();
+  const seen = onBatch.mock.calls.flatMap((c) => c[0] as LiveEvent[]);
+  expect(seen.map((e) => e.type)).toEqual(["catalog", "change"]);
+  const ch = seen[1];
+  if (ch.type === "change") expect(ch.change.id).toBe("from-b");
+});
+
+test("events queued before logout are dropped", async () => {
+  const onBatch = vi.fn();
+  fake = installFakeBackend({ session: () => admin, "session/logout": () => undefined });
+  stubFrames();
+  function Out() {
+    const { logout } = useSession();
+    return <button onClick={() => void logout()}>out</button>;
+  }
+  render(
+    <SessionProvider>
+      <LiveProvider>
+        <Probe scope={{ database: "a" }} onBatch={onBatch} />
+        <Out />
+      </LiveProvider>
+    </SessionProvider>,
+  );
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  latest().emit("change", { store: "items", kind: "CHANGE_KIND_INSERT", id: "x" });
+  latest().emit("catalog", { kind: "CATALOG_KIND_DATABASE_CREATED", database: "x" });
+  screen.getByText("out").click();
+  expect(await screen.findByText("logged out")).toBeInTheDocument();
+  flushFrames();
+  expect(onBatch).not.toHaveBeenCalled();
+});
+
+test("a hidden tab cannot grow the queue without limit: changes collapse into one ready", async () => {
+  const onBatch = vi.fn();
+  await renderLive({ database: "shop" }, onBatch);
+  const es = latest();
+  es.emit("health", { status: "SERVING_STATUS_SERVING", version: "v1", uptimeSeconds: "1" });
+  for (let i = 0; i < 5001; i++) es.emit("change", { store: "items", kind: "CHANGE_KIND_INSERT", id: `p${i}` });
+  flushFrames();
+  const batch = onBatch.mock.calls[0][0] as LiveEvent[];
+  // The backlog collapsed into one ready; only changes that arrived after the collapse follow it.
+  expect(batch.map((e) => e.type).slice(0, 2)).toEqual(["health", "ready"]);
+  expect(batch.filter((e) => e.type === "ready")).toHaveLength(1);
+  expect(batch.length).toBeLessThan(10);
+});
+
+test("a throwing subscriber does not stop the others", async () => {
+  fake = installFakeBackend({ session: () => admin });
+  stubFrames();
+  const err = vi.spyOn(console, "error").mockImplementation(() => {});
+  const good = vi.fn();
+  function Throws() {
+    useLiveEvents(() => {
+      throw new Error("boom");
+    });
+    return null;
+  }
+  render(
+    <SessionProvider>
+      <LiveProvider>
+        <Throws />
+        <Probe scope={{ database: "shop" }} onBatch={good} />
+      </LiveProvider>
+    </SessionProvider>,
+  );
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  latest().emit("ready", {});
+  flushFrames();
+  expect(good).toHaveBeenCalledTimes(1);
+  expect(err).toHaveBeenCalled();
+  err.mockRestore();
+});
