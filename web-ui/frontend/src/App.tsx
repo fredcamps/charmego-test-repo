@@ -5,6 +5,7 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { Layout } from "./pages/Layout";
 import { LoginPage } from "./pages/LoginPage";
 import { UsersPage } from "./pages/UsersPage";
+import { DatabasePage } from "./databases/DatabasePage";
 import { DatabasesPage } from "./databases/DatabasesPage";
 import { StorePage } from "./stores/StorePage";
 import { SessionProvider, useSession } from "./session/session";
@@ -34,6 +35,7 @@ export function AppRoutes() {
           <Route path="/" element={<DashboardPage />} />
           <Route path="/db/:database/:store/:tab?" element={<StorePage />} />
           <Route path="/databases" element={<DatabasesPage />} />
+          <Route path="/databases/:name" element={<DatabasePage />} />
           <Route path="/users" element={<UsersPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
