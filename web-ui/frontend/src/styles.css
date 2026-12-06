@@ -207,26 +207,43 @@ a {
   padding: 6px 8px;
 }
 
-.db-list,
-.store-list {
+.db-tree,
+.store-tree {
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
-.store-list {
-  padding-left: 12px;
-}
-
-.db-row {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-}
-
-.db-name {
-  flex: 1;
+.db-tree > li > a {
+  display: block;
+  padding: 2px 0;
   font-weight: 600;
+}
+
+.store-tree {
+  margin-left: 6px;
+}
+
+.store-tree li {
+  position: relative;
+  padding: 1px 0 1px 18px;
+  border-left: 1px solid var(--border);
+}
+
+.store-tree li:last-child {
+  border-left-color: transparent;
+}
+
+/* Elbow connector: a short bottom-left border before the link; the last item's elbow also carries the vertical stub. */
+.store-tree li::before {
+  content: "";
+  position: absolute;
+  left: -1px;
+  top: 0;
+  width: 12px;
+  height: 0.8em;
+  border-left: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
 }
 
 .store-form,

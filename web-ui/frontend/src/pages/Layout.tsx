@@ -47,8 +47,8 @@ export function Layout() {
         <NavLink to="/" end>
           Dashboard
         </NavLink>
-        <DatabaseList />
         {session?.superuser && <NavLink to="/users">Users</NavLink>}
+        <DatabaseList />
       </nav>
       <main className="content">
         <LiveError />

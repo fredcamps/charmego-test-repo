@@ -63,13 +63,11 @@ export function DatabaseList() {
       )}
       {!catalog && !error && <p className="muted">Loading databases…</p>}
       {catalog?.databases.length === 0 && <p className="muted">No databases</p>}
-      <ul className="db-list">
+      <ul className="db-tree">
         {catalog?.databases.map((db) => (
           <li key={db}>
-            <div className="db-row">
-              <span className="db-name">{db}</span>
-            </div>
-            <ul className="store-list">
+            <NavLink to={`/databases/${encodeURIComponent(db)}`}>{db}</NavLink>
+            <ul className="store-tree">
               {catalog.stores[db]?.map((s) => (
                 <li key={s.name}>
                   <NavLink to={`/db/${encodeURIComponent(db)}/${encodeURIComponent(s.name)}`}>{s.name}</NavLink>
