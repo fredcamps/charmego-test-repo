@@ -83,7 +83,7 @@ They also want:
 
 - **Frontend stack.** React 19, TypeScript, protobuf-es v2, Vitest and
   Cytoscape 3 in `web-ui/frontend`. Add no new npm packages unless a step
-  below names one.
+  below names one (only `cytoscape-fcose` is named).
 - **No server or proto change needed.** `DataService/Batch` already
   exists:
   - it runs 1–1000 operations atomically (`insert`, `upsert`, `update`,
@@ -520,20 +520,40 @@ directory as unknown. For every entry that has `RenamedFrom`:
 - **Cause.** Today only newly added nodes are laid out (`cose` on the
   new subset), so live, expanded or searched nodes land near the centre
   on top of existing ones.
+- **Measured cost of `cose`** (headless Cytoscape under Node, 2 edges
+  per node): 500 nodes 3.0 s, 2,000 nodes 53 s, 5,000 nodes 6 min 17 s.
+  Adding the elements themselves takes under 70 ms. A full layout after
+  every update would freeze the tab, so the fix places new nodes
+  incrementally and runs a full layout only when asked.
+- **Layout package.** Add `cytoscape-fcose` (user approved,
+  2026-12-06). It is the only new npm package in this design.
 - **Fix:**
-  - After any change in the set of nodes, run the layout over all nodes
-    with `randomize: false`.
-    - Nodes the user dragged (tracked by ID) and nodes already placed
-      stay locked during the run, so only new nodes move.
-    - The run uses enough `nodeOverlap` and `idealEdgeLength` that new
-      nodes settle clear of existing ones.
-  - The first load fits the view.
-  - "Re-layout" unlocks everything, runs a full layout, and fits.
-- **Acceptance.** After layout, no two node bounding boxes overlap. A
-  test asserts this on Cytoscape's headless instance, for a first load
-  and for nodes added later.
-- **Placement.** Isolated nodes (no edges) are placed in a grid beside
-  the connected part rather than stacked.
+  - **First load:** a full `fcose` layout over every node, and the view
+    is fitted. Above `FULL_LAYOUT_MAX = 1000` nodes, the first load uses
+    a `grid` layout instead and shows "Large graph: arranged in a grid.
+    Use Re-layout for a force layout (may take a while)."
+  - **Nodes added later** (Load more, Expand, search, live updates,
+    "Add node"): no layout run. Each new node is placed by a pure
+    function, `placeNew` in `src/lib/graphLayout.ts`:
+    - next to the centre of its already-placed neighbours (either edge
+      direction);
+    - nodes with no placed neighbour go in a grid beside the bounding
+      box of the placed nodes;
+    - a placed node is then nudged outward in steps until its box
+      overlaps no other node's box (a spatial grid index keeps this
+      fast).
+    - Existing nodes never move, so live updates do not rearrange the
+      graph under the cursor. Dragged nodes keep their position.
+  - **Re-layout** runs a full `fcose` layout over every node (dragged
+    ones included) and fits. Above `FULL_LAYOUT_MAX` it asks first:
+    "Re-layout N nodes? This may take a while." The canvas shows
+    "Laying out…" while it runs.
+- **Acceptance.**
+  - After a first load, a Re-layout, and adding nodes later, no two node
+    bounding boxes overlap. Tests assert this on Cytoscape's headless
+    instance, and `placeNew` has its own unit tests.
+  - **Speed:** `placeNew` for 500 new nodes on a 5,000-node canvas runs
+    in under 100 ms in the unit test.
 
 #### Go theme (`src/styles.css`, Cytoscape style)
 
@@ -577,7 +597,7 @@ directory as unknown. For every entry that has `RenamedFrom`:
 - **Inspector internals:** component split, CSS layout and keyboard
   shortcuts beyond Delete and Esc.
 - **When form edits enter pending:** per keystroke or on blur.
-- **Layout tuning:** exact `cose` parameters, and the grid used for
+- **Layout tuning:** exact `fcose` parameters, the nudge step, and the grid used for
   isolated nodes.
 - **Test fakes:** how tests fake Cytoscape interactions. Prefer driving
   the component through its buttons and the inspector, plus
