@@ -105,7 +105,7 @@
 
 ---
 
-### Task 4: Direction from the edge (`setDirected`)
+### Task 4: Click an edge to change direction, weight, or remove it (`setDirected`)
 
 **Files:**
 - Modify: `web-ui/frontend/src/lib/graphEdit.ts`, `web-ui/frontend/src/stores/GraphInspector.tsx`, `web-ui/frontend/src/stores/useGraphEditor.ts`
@@ -115,7 +115,11 @@
 - Produces:
   - `setDirected(e: Edits, loaded: Map<string, Rec>, id: string, directed: boolean): Edits`. It throws `Record <id> not found` like the other actions.
   - It changes the record's `directed` flag and keeps its `edges`. It keeps the mirror invariant as the spec describes. A node that becomes directed: every other pending undirected record drops its entry for `id`; loaded undirected ends drop it in the view only. A node that becomes undirected: every other pending undirected target gains `id` with the same weight; loaded ends match in the view only.
-  - The edge inspector gets a `Direction` select bound to the listing record's `directed` flag, with the note `Changes every edge of <id>.` It is disabled when `schema.edges.directed` is set.
+  - Clicking an edge opens the edge inspector, which offers three things together: change the relation's direction, change its weight, and remove it.
+    - `Direction` is a select (`directed` / `undirected`) bound to the listing record's `directed` flag, with the note `Changes every edge of <id>.` It is disabled when `schema.edges.directed` is set.
+    - `Weight` is a number input that calls `setEdgeWeight`. A value outside the schema's min/max shows the schema problem and disables Save, as other schema problems do.
+    - `Remove edge` calls `removeEdge`, then closes the inspector.
+    - `Revert` and the target field from Part 3 stay.
   - The node inspector's directed choice is shown for every node and calls `setDirected`.
 
 - [ ] **Step 1: Write the failing tests.**
@@ -129,6 +133,10 @@
   - `graphEditor.test.tsx`:
     - `edge inspector changes the source node's direction`: open edge a–b, choose `directed`. The note `Changes every edge of a.` is shown and the counter reads `1 unsaved change`.
     - `direction is disabled when the schema fixes it`.
+    - `clicking an edge offers direction, weight and remove`: after `onTapEdge(<a–b id>)`, the inspector shows a `Direction` select, a `Weight` input and a `Remove edge` button.
+    - `edge weight edit`: set `Weight` to 3. The pending record `a` lists `b` with weight 3, and the counter reads `1 unsaved change`.
+    - `remove edge`: click `Remove edge`. The edge is gone from the view, the inspector is closed, and the counter reads `1 unsaved change`.
+    - `weight outside the schema range disables Save`: with schema `maxWeight` 5, a weight of 9 shows the problem and Save is disabled.
 - [ ] **Step 2: Run** `npx vitest run src/lib/graphEdit.test.ts src/lib/graphSave.test.ts src/stores/graphEditor.test.tsx`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `npx vitest run && npx tsc -b`. Expected: PASS.

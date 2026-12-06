@@ -686,7 +686,11 @@ canvas:
     schema forces undirected), so a drag from a new node makes a directed
     edge (controller's call, to honour "must create a directed edge"
     without changing other nodes).
-  - The edge inspector shows `Direction: directed | undirected`. Changing
+  - Clicking an edge opens the edge inspector (user), which offers:
+    - changing the relation's direction (directed or undirected);
+    - changing its weight;
+    - removing it.
+  - The direction control shows `Direction: directed | undirected`. Changing
     it sets the `directed` flag of the record that lists the edge, and
     says `Changes every edge of <id>.` It is disabled when the schema
     fixes `edges.directed`.
