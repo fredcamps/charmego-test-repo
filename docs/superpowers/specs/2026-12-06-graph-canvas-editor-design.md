@@ -1,6 +1,12 @@
-# Graph canvas editor, read-only graph preview, layout fix and Go theme — design
+# Databases screen with rename, graph canvas editor, store tabs, layout fix and Go theme — design
 
-Status: draft 2026-12-06 (builder-checked).
+Status: draft 2026-12-06 (builder-checked twice).
+
+Built in three parts, in this order, each with its own plan:
+
+1. **Server:** the `RenameDatabase` RPC.
+2. **Databases screen.**
+3. **Graph work:** the canvas editor, store tabs, layout fix and Go theme.
 
 ## Intent
 
@@ -44,6 +50,12 @@ They also want:
   Search results carry visible Edit and Delete buttons.
 - **Go theme.** The whole UI, not only the graph, uses the Go brand
   palette.
+
+- **Databases screen.** The sidebar's "Databases" heading links to a
+  `/databases` screen. There you can:
+  - create, rename and delete databases;
+  - manage a database's stores;
+  - grant and revoke users' access to a database.
 
 ## Non-goals
 
@@ -128,7 +140,218 @@ action straight away).
 
 ## Design
 
-### Pending changes model (`src/lib/graphEdit.ts`, pure, unit-tested)
+### Part 1: `RenameDatabase` (server)
+
+**API**
+
+- New `DefinitionService` method:
+  `rpc RenameDatabase(RenameDatabaseRequest) returns (RenameDatabaseResponse);`
+  - `message RenameDatabaseRequest { string name = 1; string new_name = 2; }`
+    — both fields required.
+  - `message RenameDatabaseResponse {}`.
+  - Needs superuser, like `CreateDatabase` and `DropDatabase`.
+- Status codes:
+  - `INVALID_ARGUMENT`: an invalid name, or `new_name` equal to `name`.
+  - `NOT_FOUND`: `name` does not exist.
+  - `ALREADY_EXISTS`: `new_name` is already taken.
+  - `FAILED_PRECONDITION`: renaming the default database, matching the
+    rule for dropping it.
+  - `UNAVAILABLE` during shutdown.
+
+**Catalog: `Catalog.RenameDatabase(name, newName string) error`**
+
+Runs under the catalog write lock, so no other catalog operation
+interleaves. In order:
+
+1. Validate the request.
+2. Record the rename in `catalog.json` before touching any file. The
+   entry moves to `newName` with a marker `RenamedFrom: name`, and the
+   file is saved. If the save fails, nothing has changed.
+3. Close every store of the database that keeps data on disk: graph with
+   a journal, `graph-olap` with a journal, and `diskann`. Their open files
+   and saved paths still point at the old directory.
+   - Stores that keep data only in memory (`hnsw`, and graph with
+     `graph_journal = off`) are **not closed**. Closing them would lose
+     their data. They move to the new name as they are.
+4. Rename `databases/<name>` to `databases/<newName>` with `os.Rename`.
+5. Reopen the closed stores from the new paths.
+6. Clear the marker and save `catalog.json`.
+7. Replace the `Database` object. The old `*Database` is marked renamed,
+   so a request still holding it fails with NOT_FOUND. A new `*Database`
+   for `newName` holds the reopened stores and the moved in-memory stores.
+8. Publish `DatabaseRenamed`.
+
+If step 4 or 5 fails, the error is returned and the marker stays. The
+next `Open` finishes the rename.
+
+**Crash recovery in `Catalog.Open`**
+
+This runs before `removeLeftovers`, which would otherwise delete the old
+directory as unknown. For every entry that has `RenamedFrom`:
+
+- If `databases/<old>` exists and `databases/<new>` does not, rename it.
+- Clear the marker and save.
+- If both directories exist, fail `Open` with `ErrInvalid`, naming both
+  paths. That state only arises from manual tampering.
+
+**Grants (server)**
+
+- Grants on `name` move to `newName`, in the same way as
+  `Server.dropDatabase`, under `grantMu`.
+  - Before the catalog step, copy every grant on `name` to `newName`
+    with a new `Auth.CopyGrants(from, to)`.
+  - After the rename succeeds, remove the old grants with
+    `Auth.RevokeDatabase(name)`.
+  - If the catalog rename fails before it takes effect, remove the
+    copies.
+- At startup, the server compares the catalog with the users file. Any
+  database whose rename was finished during catalog recovery has its old
+  grants moved, using the catalog's list of finished renames. This way a
+  database created later under the old name never inherits them.
+- A failure only ever loses access, never grants it.
+
+**Event**
+
+- New `changefeed.DatabaseRenamed`, appended after `StoreAltered`.
+- Proto: `CATALOG_KIND_DATABASE_RENAMED = 7;`, plus a new field
+  `string new_name` on the catalog change message.
+- Routed like `DatabaseDropped`:
+  - catalog-feed subscribers receive it;
+  - subscribers of the old database receive it, and their subscriptions
+    then end.
+- The web backend's SSE passes it through, so the web UI can follow the
+  rename.
+
+**Docs**
+
+`docs/API.md`, `TODO_LIST.md` (if it lists the item) and
+`INTERNAL_PACKAGES.md`.
+
+**Tests**
+
+- Rename with each engine type. Data survives, including in-memory
+  stores.
+- Restart after a rename.
+- Crash between saving `catalog.json` and renaming the directory, using
+  a test hook. The next `Open` finishes the rename, and the data is
+  intact.
+- Grants move to the new name.
+- Error codes.
+- A Watch subscriber of the old database gets `DATABASE_RENAMED` with
+  `new_name`, and its stream then ends.
+- A write racing the rename either lands before it or fails with
+  NOT_FOUND. It never lands in the old directory.
+
+**Decisions after the builder check** (controller's calls)
+
+- **Commit events from stores that stay open.** The catalog's `OnCommit`
+  closure stops capturing the database name.
+  - It reads the name from a small per-database holder, a pointer the
+    catalog owns, and the rename updates that holder under the catalog
+    lock.
+  - This way the in-memory stores that stay open publish under the new
+    name.
+  - The same holder is used for every store, which keeps the code the
+    same for both kinds.
+- **Ending the old Watch stream.** A Watch on the old database receives
+  `DATABASE_RENAMED`, with `new_name`, and then ends with NOT_FOUND, as a
+  drop does (`monitor.go`).
+  - The web backend hub (`hub.go`) remembers that the last catalog event
+    it forwarded for that scope was a rename. It then sends
+    `reset renamed`, not `reset dropped`.
+  - The frontend navigates on the `DATABASE_RENAMED` event itself, so the
+    reset arrives for a scope it has already left and is ignored, as
+    scope-change filtering already does.
+  - `monitor.go`, `hub.go` and their tests are in scope.
+- **Writes that race the rename.** A write that holds a store handle
+  while the rename runs either lands before the store closes or fails.
+  - A closed store fails with `CLOSED`, which maps to `UNAVAILABLE`.
+  - A request that looks the database up after the swap gets `NOT_FOUND`.
+  - The test accepts either, and asserts that no successful write is
+    lost: after a reopen, every acknowledged write is present under the
+    new name.
+- **The marker's on-disk shape and the pending grant move.**
+  - `databaseEntry` gains `RenamedFrom string \`json:"renamed_from,omitempty"\``.
+    There is no version bump: the field appears only during a rename.
+    An older binary would refuse such a file, because the decoder rejects
+    unknown fields. That is acceptable, since only a crashed rename
+    leaves it.
+  - The marker is cleared only after the grants have moved, so it also
+    marks a grant move that has not finished yet.
+  - The catalog exposes `PendingRenames() map[string]string`, mapping
+    new name to old, and `FinishRename(newName string) error`, which
+    clears the marker and saves.
+  - Order for an online rename:
+    1. Copy the grants.
+    2. Save the catalog with the marker.
+    3. Rename the directory.
+    4. Reopen the stores.
+    5. Revoke the old grants.
+    6. Call `FinishRename`.
+  - At startup, the catalog's `Open` finishes any directory rename it
+    finds. The server then moves the grants for each pending rename and
+    calls `FinishRename`. Every step is safe to repeat.
+- **Moving grants.**
+  - `Auth.CopyGrants(from, to string)` overwrites any grant a user already
+    has on `to`, so the moved grants win. A stale grant on an unused name
+    can only come from editing the users file by hand.
+  - Grants on all databases (`*`) are never touched.
+  - `*` is not a valid database name, so it can never be renamed.
+
+### Part 2: Databases screen (`/databases`)
+
+- **Sidebar.**
+  - The "Databases" heading becomes a link to `/databases`.
+  - The inline "Create database", drop and "New store" controls move off
+    the sidebar, which then only lists databases and stores for
+    navigation.
+- **List.** One table row per database, showing:
+  - the name;
+  - the store count (from `ListStores`);
+  - an access summary, shown only to superusers (from `ListUsers`):
+    "alice (admin), bob (read)";
+  - **Edit** and **Delete** buttons.
+  - "+ New database" opens an inline form that calls `CreateDatabase`.
+- **Delete.** Deleting keeps today's type-to-confirm: you type the
+  database name, then confirm.
+- **Edit** opens `/databases/<name>` with three sections:
+  - **Name.** A rename form that calls `RenameDatabase`. On success the
+    page moves to `/databases/<new>`. It is hidden for the default
+    database.
+  - **Stores.** The table lists each store's name, engine and schema
+    summary.
+    - "New store" opens today's `StoreCreateForm`.
+    - Each store has a drop button, with type-to-confirm, and an "Open"
+      link to the store page. Edit schema lives on the store's Overview.
+  - **Access.** This section is for superusers only. A table shows each
+    user's privilege on this database, with a select (read, write,
+    admin, or none) that calls `Grant` or `Revoke`.
+    - Grants on all databases (`*`) are shown read-only, with the note
+      "via all databases".
+- **Permissions.** The session already says whether the user is a
+  superuser (`session.superuser`). It decides what is shown:
+  - Create, rename and delete database, and the Access section, need
+    superuser, and are hidden for everyone else, as the sidebar does
+    today.
+  - Store create and drop need ADMIN on the database, which the UI cannot
+    see, so they are shown to everyone. The server enforces them, and
+    `PERMISSION_DENIED` shows inline.
+  - `ListUsers` already returns each user's grants, including `*`, so
+    the Access table needs no new RPC.
+  - These are controller's calls.
+- **Live updates.**
+  - A `DATABASE_CREATED`, `DATABASE_DROPPED` or `DATABASE_RENAMED`
+    event reloads the list and the sidebar.
+  - On a store page or a database page whose database was renamed, the
+    UI navigates to the same page under `new_name` and moves its live
+    scope there.
+  - If the database was dropped, the page shows "This database was
+    deleted" with a link to `/databases`.
+
+
+### Part 3: Graph work
+
+#### Pending changes model (`src/lib/graphEdit.ts`, pure, unit-tested)
 
 - **Pending state.** The tab holds the loaded records, the base, and a
   pending map: record ID → `{ kind: "new" | "changed" | "deleted", record }`.
@@ -199,7 +422,7 @@ action straight away).
     the server, it gets a "deleted on server" marker, and Save's
     pre-check reports it.
 
-### Graph tab editing UI (`GraphTab`, `GraphView`, new `GraphInspector`)
+#### Graph tab editing UI (`GraphTab`, `GraphView`, new `GraphInspector`)
 
 - Editing is on for `GRAPH` and `GRAPH_OLAP` stores. Controls are shown to
   everyone who can open the store; the server enforces WRITE and
@@ -255,7 +478,7 @@ action straight away).
   shown on that node in the inspector, and Save is disabled while any
   exist. The pending counter lists them.
 
-### Read-only preview on the store's main page
+#### Read-only preview on the store's main page
 
 - **Where it shows.** For graph engines (`GRAPH`, `GRAPH_OLAP`), the
   store's default view (`/db/<db>/<store>` with no tab) shows a
@@ -268,7 +491,7 @@ action straight away).
 - **Live behaviour.** It follows live changes like the Graph tab, and
   never loads more than its cap.
 
-### Store page tabs and Search actions (`StorePage`, `SearchTab`)
+#### Store page tabs and Search actions (`StorePage`, `SearchTab`)
 
 - **Tabs** (controller's call for the order and the name "Overview"),
   shown as a tab bar on `/db/<db>/<store>/<tab>`:
@@ -292,7 +515,7 @@ action straight away).
   - After a save, the row shows the saved record. The search is not
     re-run, so the hit order stays stable.
 
-### Layout fix (`GraphView`)
+#### Layout fix (`GraphView`)
 
 - **Cause.** Today only newly added nodes are laid out (`cose` on the
   new subset), so live, expanded or searched nodes land near the centre
@@ -312,7 +535,7 @@ action straight away).
 - **Placement.** Isolated nodes (no edges) are placed in a grid beside
   the connected part rather than stacked.
 
-### Go theme (`src/styles.css`, Cytoscape style)
+#### Go theme (`src/styles.css`, Cytoscape style)
 
 - **Colours.** The CSS variables move to the Go brand palette:
 
