@@ -8,3 +8,10 @@ export function accessSummary(users: User[], database: string): string {
     .map((g) => `${g.username} (${(Privilege[g.privilege] ?? String(g.privilege)).toLowerCase()})`);
   return parts.length === 0 ? "—" : parts.join(", ");
 }
+
+/** A user's own grant on a database, and the one they hold through "*". */
+export function privilegeOn(user: User, database: string): { direct?: Privilege; viaAll?: Privilege } {
+  const direct = user.grants.find((g) => g.database === database)?.privilege;
+  const viaAll = user.grants.find((g) => g.database === "*")?.privilege;
+  return { ...(direct !== undefined && { direct }), ...(viaAll !== undefined && { viaAll }) };
+}

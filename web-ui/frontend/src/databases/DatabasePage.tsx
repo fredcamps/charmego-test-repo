@@ -6,6 +6,7 @@ import { describeSchema } from "../lib/schema";
 import { useLiveEvents, useLiveScope } from "../live/live";
 import { useSession } from "../session/session";
 import { StoreCreateForm } from "../stores/StoreCreateForm";
+import { AccessSection } from "./AccessSection";
 import { ConfirmByName } from "./ConfirmByName";
 
 const RELOAD_ON = new Set([CatalogKind.STORE_CREATED, CatalogKind.STORE_DROPPED, CatalogKind.STORE_ALTERED]);
@@ -144,6 +145,7 @@ export function DatabasePage() {
       {superuser && (
         <section aria-label="Access">
           <h2>Access</h2>
+          <AccessSection database={name} />
         </section>
       )}
     </div>

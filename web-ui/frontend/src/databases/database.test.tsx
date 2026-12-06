@@ -4,7 +4,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, expect, test } from "vitest";
 import { LiveProvider } from "../live/live";
 import { SessionProvider } from "../session/session";
-import { apiError, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
+import { apiError, FakeEventSource, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
 import { DatabasePage } from "./DatabasePage";
 
 let fake: FakeBackend;
@@ -12,6 +12,13 @@ afterEach(() => fake?.restore());
 
 const admin = { username: "admin", superuser: true, expiresAt: 1796475433 };
 const alice = { username: "alice", superuser: false, expiresAt: 1796475433 };
+
+const accessUsers = [
+  { username: "alice", superuser: false, grants: [{ database: "shop", privilege: "PRIVILEGE_READ" }] },
+  { username: "bob", superuser: false, grants: [] },
+  { username: "carol", superuser: false, grants: [{ database: "*", privilege: "PRIVILEGE_WRITE" }] },
+  { username: "root", superuser: true, grants: [] },
+];
 
 type Routes = Parameters<typeof installFakeBackend>[0];
 
@@ -33,6 +40,9 @@ async function renderPage(routes: Routes = {}, session = admin) {
         { name: "vecs", engine: "ENGINE_HNSW" },
       ],
     }),
+    "ControlService/ListUsers": () => ({ users: accessUsers }),
+    "ControlService/Grant": () => ({}),
+    "ControlService/Revoke": () => ({}),
     ...routes,
   });
   render(
@@ -173,4 +183,70 @@ test("a server error is shown", async () => {
   await user.click(screen.getByRole("button", { name: "Create store" }));
   const alert = await screen.findByRole("alert");
   expect(within(alert).getByText("ALREADY_EXISTS: store exists")).toBeInTheDocument();
+});
+
+const accessRow = async (name: string) => (await screen.findByRole("cell", { name })).closest("tr")!;
+
+test("lists users with their privilege on this database", async () => {
+  await renderPage();
+  expect(within(await accessRow("alice")).getByRole("combobox")).toHaveValue("read");
+  expect(within(await accessRow("bob")).getByRole("combobox")).toHaveValue("none");
+  const carol = await accessRow("carol");
+  expect(within(carol).queryByRole("combobox")).toBeNull();
+  expect(within(carol).getByText("write via all databases")).toBeInTheDocument();
+  expect(screen.queryByRole("cell", { name: "root" })).toBeNull();
+});
+
+test("choosing a privilege grants it", async () => {
+  const user = await renderPage();
+  const bob = await accessRow("bob");
+  const before = calls("ControlService/ListUsers").length;
+  await user.selectOptions(within(bob).getByRole("combobox"), "write");
+  await waitFor(() => expect(calls("ControlService/Grant")).toHaveLength(1));
+  expect(calls("ControlService/Grant")[0].body).toEqual({ username: "bob", grant: { database: "shop", privilege: "PRIVILEGE_WRITE" } });
+  await waitFor(() => expect(calls("ControlService/ListUsers").length).toBeGreaterThan(before));
+});
+
+test("choosing none revokes", async () => {
+  const user = await renderPage();
+  await user.selectOptions(within(await accessRow("alice")).getByRole("combobox"), "none");
+  await waitFor(() => expect(calls("ControlService/Revoke")).toHaveLength(1));
+  expect(calls("ControlService/Revoke")[0].body).toEqual({ username: "alice", database: "shop" });
+});
+
+test("a failed grant reverts the select", async () => {
+  const user = await renderPage({ "ControlService/Grant": () => apiError(500, "INTERNAL", "internal error") });
+  const bob = await accessRow("bob");
+  await user.selectOptions(within(bob).getByRole("combobox"), "write");
+  expect(await screen.findByRole("alert")).toHaveTextContent("INTERNAL: internal error");
+  await waitFor(() => expect(within(bob).getByRole("combobox")).toHaveValue("none"));
+});
+
+test("a user with a direct grant and a * grant shows the direct one in the select and the note", async () => {
+  await renderPage({
+    "ControlService/ListUsers": () => ({
+      users: [
+        {
+          username: "carol2",
+          superuser: false,
+          grants: [
+            { database: "shop", privilege: "PRIVILEGE_READ" },
+            { database: "*", privilege: "PRIVILEGE_ADMIN" },
+          ],
+        },
+      ],
+    }),
+  });
+  const r = await accessRow("carol2");
+  expect(within(r).getByRole("combobox")).toHaveValue("read");
+  expect(within(r).getByText("admin via all databases")).toBeInTheDocument();
+});
+
+test("ACCESS_CHANGED reloads the users", async () => {
+  await renderPage();
+  await accessRow("alice");
+  await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+  const before = calls("ControlService/ListUsers").length;
+  FakeEventSource.instances[0].emit("catalog", { kind: "CATALOG_KIND_ACCESS_CHANGED", database: "shop" });
+  await waitFor(() => expect(calls("ControlService/ListUsers").length).toBeGreaterThan(before));
 });
