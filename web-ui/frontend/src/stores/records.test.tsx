@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { afterEach, expect, test } from "vitest";
+import { Link, MemoryRouter, Route, Routes } from "react-router-dom";
+import { afterEach, expect, test, vi } from "vitest";
 import { LiveProvider } from "../live/live";
 import { SessionProvider } from "../session/session";
 import { FakeEventSource, installFakeBackend, type FakeBackend } from "../test/fakeBackend";
@@ -222,4 +222,59 @@ test("a vector store has no graph tabs", async () => {
   await renderStore("details", { "DefinitionService/DescribeStore": describeStore("ENGINE_DISKANN", "0") });
   const nav = await screen.findByRole("navigation", { name: "Store tabs" });
   expect(within(nav).getAllByRole("link").map((a) => a.textContent)).toEqual(["Details", "Records", "Search"]);
+});
+
+test("a slow reload of the previous store does not replace the new store's description", async () => {
+  let aCalls = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((r) => (release = r));
+  fake = installFakeBackend({
+    session: () => admin,
+    "DefinitionService/DescribeStore": (body) => {
+      const name = (body as { store: { store: string } }).store.store;
+      return { store: { name, engine: name === "a" ? "ENGINE_HNSW" : "ENGINE_GRAPH", vectorDimension: 2, vectorMetric: "METRIC_L2" }, recordCount: "0" };
+    },
+  });
+  const inner = globalThis.fetch;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const res = await inner(input, init);
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (String(input).endsWith("DefinitionService/DescribeStore") && body.includes('"a"') && ++aCalls === 2) await gate;
+    return res;
+  });
+  render(
+    <MemoryRouter initialEntries={["/db/shop/a/details"]}>
+      <SessionProvider>
+        <LiveProvider>
+          <Link to="/db/shop/b/details">to b</Link>
+          <Routes>
+            <Route path="/db/:database/:store/:tab?" element={<StorePage />} />
+          </Routes>
+        </LiveProvider>
+      </SessionProvider>
+    </MemoryRouter>,
+  );
+  await screen.findByRole("link", { name: "Records" });
+  expect(screen.queryByRole("link", { name: "Graph" })).toBeNull();
+  await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+  act(() => FakeEventSource.instances[0].emit("ready", {}));
+  await waitFor(() => expect(aCalls).toBe(2));
+  await userEvent.setup().click(screen.getByText("to b"));
+  await screen.findByRole("link", { name: "Graph" });
+  release();
+  await new Promise((r) => setTimeout(r, 50));
+  expect(screen.getByRole("link", { name: "Graph" })).toBeInTheDocument();
+});
+
+test("turning Live back on reloads the page", async () => {
+  let n = 0;
+  const user = await renderStore("records", {
+    "DefinitionService/DescribeStore": describeStore("ENGINE_HNSW", "1"),
+    "QueryService/List": () => ({ records: [vec(++n)], nextPageToken: "" }),
+  });
+  await screen.findByRole("button", { name: "1" });
+  await user.click(screen.getByLabelText("Live"));
+  expect(calls("QueryService/List")).toHaveLength(1);
+  await user.click(screen.getByLabelText("Live"));
+  await screen.findByRole("button", { name: "2" });
 });

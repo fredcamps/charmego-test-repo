@@ -171,7 +171,10 @@ export function RecordsTab({ database, store, info }: { database: string; store:
       )}
       <div className="toolbar">
         <label>
-          <input type="checkbox" checked={live} onChange={(e) => setLive(e.target.checked)} /> Live
+          <input type="checkbox" checked={live} onChange={(e) => {
+              setLive(e.target.checked);
+              if (e.target.checked) void load(tokenRef.current);
+            }} /> Live
         </label>
         <button onClick={goPrevious} disabled={tokens.length <= 1}>
           Previous

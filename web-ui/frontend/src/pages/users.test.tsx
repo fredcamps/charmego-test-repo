@@ -131,3 +131,16 @@ test("ACCESS_CHANGED reloads the lists", async () => {
   act(() => FakeEventSource.instances[FakeEventSource.instances.length - 1].emit("catalog", { kind: "CATALOG_KIND_ACCESS_CHANGED", database: "", store: "", timeUnixMs: "0" }));
   await waitFor(() => expect(sent("ControlService/ListUsers").length).toBeGreaterThan(before));
 });
+
+test("a successful reload clears an earlier load error", async () => {
+  let fail = true;
+  await renderUsers(admin, {
+    "ControlService/ListUsers": () => (fail ? apiError(500, "INTERNAL", "boom") : users()),
+  });
+  await screen.findByText(/boom/);
+  fail = false;
+  await waitFor(() => expect(FakeEventSource.instances.length).toBeGreaterThan(0));
+  act(() => FakeEventSource.instances[FakeEventSource.instances.length - 1].emit("ready", {}));
+  await screen.findByText("bob");
+  expect(screen.queryByText(/boom/)).toBeNull();
+});

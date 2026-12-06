@@ -76,6 +76,7 @@ export function UsersPage() {
         if (g !== gen.current) return;
         setUsers(u.users);
         setDatabases(d.names);
+        setError("");
       },
       (err) => g === gen.current && setError(errorText(err)),
     );

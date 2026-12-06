@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { NavLink, useParams } from "react-router-dom";
 import { errorText, rpc } from "../api/rpc";
 import { DefinitionService, Engine, type DescribeStoreResponse } from "../gen/charmego/v1/charmego_pb";
@@ -31,15 +31,19 @@ export function StorePage() {
   const [version, setVersion] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
+  const seq = useRef(0);
+
   const load = useCallback(
     async (signal?: AbortSignal) => {
+      const mine = ++seq.current;
       try {
         const d = await rpc(DefinitionService.method.describeStore, { store: { database, store } }, { signal });
+        if (mine !== seq.current) return;
         setDesc(d);
         setVersion((v) => v + 1);
         setError(null);
       } catch (err) {
-        if (!signal?.aborted) setError(errorText(err));
+        if (!signal?.aborted && mine === seq.current) setError(errorText(err));
       }
     },
     [database, store],
@@ -49,7 +53,10 @@ export function StorePage() {
     setDesc(null);
     const ctl = new AbortController();
     void load(ctl.signal);
-    return () => ctl.abort();
+    return () => {
+      seq.current++;
+      ctl.abort();
+    };
   }, [load]);
 
   useLiveEvents((batch) => {
