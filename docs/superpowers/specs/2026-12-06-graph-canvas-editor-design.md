@@ -17,7 +17,10 @@ They also want:
 
 - the same graph shown read-only on the store's main page (`/db/<database>/<store>/`),
 - nodes no longer drawn on top of each other when the graph first loads,
-- a better look and feel, with a theme built from the Go brand colours.
+- a better look and feel, with a theme built from the Go brand colours;
+- the store page (`/db/<database>/<store>/`) organised as tabs for Search,
+  Graph (view/edit) and the record list, with visible Edit and Delete
+  buttons on every search result.
 
 ## Goals
 
@@ -36,6 +39,9 @@ They also want:
 - **No overlapping nodes.** After any load, "Load more", "Expand", search
   or live update, no two nodes overlap. Nodes you dragged stay where you
   put them, and a "Re-layout" button re-runs the layout for everything.
+- **Store tabs.** The store page's tabs are, in order: Overview, Search,
+  Graph (graph engines only), Records, and Analytics (graph-olap only).
+  Search results carry visible Edit and Delete buttons.
 - **Go theme.** The whole UI, not only the graph, uses the Go brand
   palette.
 
@@ -261,6 +267,30 @@ action straight away).
   key, metadata and edges in a small read-only panel.
 - **Live behaviour.** It follows live changes like the Graph tab, and
   never loads more than its cap.
+
+### Store page tabs and Search actions (`StorePage`, `SearchTab`)
+
+- **Tabs** (controller's call for the order and the name "Overview"),
+  shown as a tab bar on `/db/<db>/<store>/<tab>`:
+
+  | Tab | Path | Content |
+  |---|---|---|
+  | Overview | `/db/<db>/<store>` (no tab; `details` stays an alias) | read-only graph preview (graph engines) above today's Details content, including "Edit schema" |
+  | Search | `search` | today's Search, plus row actions |
+  | Graph | `graph` | the canvas editor; graph engines only |
+  | Records | `records` | today's record list with its node panel |
+  | Analytics | `analytics` | unchanged; graph-olap only |
+
+- **Search row actions.** Every result row gets **Edit** and **Delete**
+  buttons, always visible, not shown on hover.
+  - Edit opens the same side panel the Records tab uses (`RecordPanel`),
+    with Save, Upsert, Delete and Close. These write straight away, as in
+    the Records tab; staging until Save applies to the graph canvas only.
+  - Delete asks for confirmation inline, as the Records tab does, then
+    deletes. The row shows the existing "deleted" marker.
+  - A deleted row disables Edit.
+  - After a save, the row shows the saved record. The search is not
+    re-run, so the hit order stays stable.
 
 ### Layout fix (`GraphView`)
 
