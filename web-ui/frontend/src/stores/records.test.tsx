@@ -331,6 +331,20 @@ test("row Edit opens the record and Save updates", async () => {
   expect(calls("DataService/Insert")).toHaveLength(0);
 });
 
+test("Save on an open record that was deleted inserts it again", async () => {
+  const user = await renderStore("records", graphRoutes());
+  const row = (await screen.findByRole("button", { name: "a" })).closest("tr") as HTMLElement;
+  await user.click(within(row).getByRole("button", { name: "Edit" }));
+  const panel = await screen.findByRole("region", { name: "Open record" });
+  await waitFor(() => expect(within(panel).getByLabelText("Metadata value 1")).toHaveValue("A"));
+  act(() => FakeEventSource.instances[0].emit("change", change("CHANGE_KIND_DELETE", undefined, "a")));
+  expect(await within(panel).findByText("deleted")).toBeInTheDocument();
+  await user.click(within(panel).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(calls("DataService/Insert")).toHaveLength(1));
+  expect(calls("DataService/Insert")[0].body).toMatchObject({ record: { id: "a", metadata: { name: "A" } } });
+  expect(calls("DataService/Update")).toHaveLength(0);
+});
+
 test("row Delete asks for confirmation, then deletes", async () => {
   const user = await renderStore("records", graphRoutes());
   const row = (await screen.findByRole("button", { name: "a" })).closest("tr") as HTMLElement;

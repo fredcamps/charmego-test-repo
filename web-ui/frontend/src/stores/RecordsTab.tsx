@@ -278,7 +278,7 @@ export function RecordsTab({ database, store, info }: { database: string; store:
           status={status}
           confirming={confirming}
           setConfirming={setConfirming}
-          onSave={() => void save(open ? "update" : "insert")}
+          onSave={() => void save(open && !open.deleted ? "update" : "insert")}
           onUpsert={() => void save("upsert")}
           onDelete={() => void remove()}
           onClose={() => {
