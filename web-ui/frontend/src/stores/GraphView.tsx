@@ -1,6 +1,6 @@
 import cytoscape from "cytoscape";
 import fcose from "cytoscape-fcose";
-import { useEffect, useRef } from "react";
+import { type KeyboardEvent, useEffect, useRef } from "react";
 import type { GraphEdge, GraphNode } from "../lib/graph";
 import { type Box, FULL_LAYOUT_MAX, placeNew, separate } from "../lib/graphLayout";
 
@@ -34,7 +34,16 @@ export type GraphViewProps = {
   relayout?: number;
   /** Layout notices for display near the canvas; null clears. */
   onLayoutNotice?: (notice: string | null) => void;
+  /** Node taps go to onSelect in every mode; the caller decides what a tap means. Delete applies in select mode only. */
+  mode?: "select" | "connect" | "add";
   onSelect: (id: string) => void;
+  /** A tap on empty canvas, in model coordinates. */
+  onTapBackground?: (pos: { x: number; y: number }) => void;
+  onTapEdge?: (id: string) => void;
+  /** Delete or Backspace pressed while the canvas has the focus (select mode). */
+  onDeleteKey?: () => void;
+  /** Positions for nodes added by a click; they are put there instead of being placed. */
+  pending?: Map<string, { x: number; y: number }>;
 };
 
 /** Edge width in px: linear from MIN_WIDTH at the lowest weight to MAX_WIDTH at the highest. */
@@ -158,18 +167,49 @@ const STYLE: cytoscape.StylesheetJson = [
 ];
 
 /** A Cytoscape instance mounted in a div and updated in place; no wrapper package. */
-export function GraphView({ nodes, edges, highlight, flash, status, relayout, onLayoutNotice, onSelect }: GraphViewProps) {
+export function GraphView({
+  nodes,
+  edges,
+  highlight,
+  flash,
+  status,
+  relayout,
+  onLayoutNotice,
+  mode = "select",
+  onSelect,
+  onTapBackground,
+  onTapEdge,
+  onDeleteKey,
+  pending,
+}: GraphViewProps) {
   const box = useRef<HTMLDivElement>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
-  const select = useRef(onSelect);
-  select.current = onSelect;
+  // Cytoscape handlers are bound once; they read the latest callbacks through this ref.
+  const handlers = useRef({ onSelect, onTapBackground, onTapEdge });
+  handlers.current = { onSelect, onTapBackground, onTapEdge };
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
   const notice = useRef(onLayoutNotice);
   notice.current = onLayoutNotice;
   const lastRelayout = useRef(relayout);
 
   useEffect(() => {
     const cy = cytoscape({ container: box.current, elements: [], style: STYLE, wheelSensitivity: 0.3 });
-    cy.on("tap", "node", (ev) => select.current(ev.target.id()));
+    // Cytoscape stops the mousedown default, so a tap focuses the canvas for the Delete key.
+    const focus = () => box.current?.focus();
+    cy.on("tap", (ev) => {
+      if (ev.target !== cy) return;
+      focus();
+      handlers.current.onTapBackground?.({ x: ev.position.x, y: ev.position.y });
+    });
+    cy.on("tap", "edge", (ev) => {
+      focus();
+      handlers.current.onTapEdge?.(ev.target.id());
+    });
+    cy.on("tap", "node", (ev) => {
+      focus();
+      handlers.current.onSelect(ev.target.id());
+    });
     cyRef.current = cy;
     return () => {
       cyRef.current = null;
@@ -190,7 +230,7 @@ export function GraphView({ nodes, edges, highlight, flash, status, relayout, on
       min = Math.min(min, e.weight);
       max = Math.max(max, e.weight);
     }
-    const added: string[] = [];
+    let added: string[] = [];
     cy.batch(() => {
       cy.edges().forEach((e) => {
         if (!wantedEdges.has(e.id())) e.remove();
@@ -224,6 +264,11 @@ export function GraphView({ nodes, edges, highlight, flash, status, relayout, on
         else el.data(data);
       }
     });
+    // Nodes added by a click go where the user clicked; the rest are laid out or placed.
+    const at = pendingRef.current;
+    const clicked = added.filter((id) => at?.has(id));
+    for (const id of clicked) cy.getElementById(id).position({ ...at!.get(id)! });
+    if (clicked.length > 0) added = added.filter((id) => !at!.has(id));
     if (added.length === 0) return;
     if (added.length === cy.nodes().length) {
       const text = firstLayout(cy);
@@ -283,5 +328,21 @@ export function GraphView({ nodes, edges, highlight, flash, status, relayout, on
     };
   }, [flash]);
 
-  return <div ref={box} className="graph-canvas" role="img" aria-label="Graph" style={{ height: 480, border: "1px solid var(--border)", background: "var(--panel)" }} />;
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (mode !== "select" || (e.key !== "Delete" && e.key !== "Backspace")) return;
+    e.preventDefault();
+    onDeleteKey?.();
+  };
+
+  return (
+    <div
+      ref={box}
+      className={`graph-canvas mode-${mode}`}
+      role="img"
+      aria-label="Graph"
+      tabIndex={0}
+      onKeyDown={onKeyDown}
+      style={{ height: 480, border: "1px solid var(--border)", background: "var(--panel)" }}
+    />
+  );
 }

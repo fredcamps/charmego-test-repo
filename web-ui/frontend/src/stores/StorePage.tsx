@@ -114,7 +114,7 @@ export function StorePage() {
           {tab === "records" && <RecordsTab database={database} store={store} info={info} />}
           {tab === "graph" && (
             <Suspense fallback={<p className="muted">Loading graph</p>}>
-              <GraphTab database={database} store={store} />
+              <GraphTab database={database} store={store} info={info} />
             </Suspense>
           )}
           {tab === "search" && <SearchTab key={`${database}/${store}`} database={database} store={store} info={info} />}

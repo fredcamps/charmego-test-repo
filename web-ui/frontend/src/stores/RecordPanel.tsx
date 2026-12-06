@@ -29,39 +29,24 @@ function choices(schema: Schema | undefined, key: string): string[] | undefined 
   return undefined;
 }
 
-export function RecordPanel(p: Props) {
-  const { draft, schema, vector, open } = p;
+/** The schema-aware metadata rows of a record draft: required keys fixed, enum and bool values chosen. */
+export function MetadataFields({
+  draft,
+  setDraft,
+  schema,
+}: {
+  draft: RecordDraft;
+  setDraft: (f: (d: RecordDraft) => RecordDraft) => void;
+  schema: Schema | undefined;
+}) {
   const setMeta = (i: number, patch: Partial<{ key: string; value: string }>) =>
-    p.setDraft((d) => ({ ...d, metadata: d.metadata.map((m, j) => (j === i ? { ...m, ...patch } : m)) }));
-  const setEdge = (i: number, patch: Partial<{ to: string; weight: string }>) =>
-    p.setDraft((d) => ({ ...d, edges: d.edges.map((e, j) => (j === i ? { ...e, ...patch } : e)) }));
-
+    setDraft((d) => ({ ...d, metadata: d.metadata.map((m, j) => (j === i ? { ...m, ...patch } : m)) }));
   // With a schema that forbids unknown keys, a new row picks one of the fields not yet in the draft.
   const closed = schema !== undefined && !schema.allowUnknown;
   const used = new Set(draft.metadata.map((m) => m.key.trim()));
   const unused = schema ? Object.keys(schema.fields).sort().filter((n) => !used.has(n)) : [];
-
   return (
-    <section className="record-panel" aria-label={open ? "Open record" : "New record"}>
-      <h2>{open ? `Record ${open.id}` : p.label}</h2>
-      {open?.deleted && <p className="error">deleted</p>}
-      <label>
-        ID <input value={draft.id} onChange={(e) => p.setDraft((d) => ({ ...d, id: e.target.value }))} />
-      </label>
-      {vector ? (
-        <label>
-          Vector <input value={draft.vector} onChange={(e) => p.setDraft((d) => ({ ...d, vector: e.target.value }))} />
-        </label>
-      ) : (
-        <label>
-          <input
-            type="checkbox"
-            checked={draft.directed}
-            onChange={(e) => p.setDraft((d) => ({ ...d, directed: e.target.checked }))}
-          />{" "}
-          Directed
-        </label>
-      )}
+    <>
       <h3>Metadata</h3>
       {draft.metadata.map((m, i) => {
         const field = schema?.fields[m.key.trim()];
@@ -97,17 +82,48 @@ export function RecordPanel(p: Props) {
               <input aria-label={`Metadata value ${i + 1}`} value={m.value} onChange={(e) => setMeta(i, { value: e.target.value })} />
             )}
             {!fixed && (
-              <button onClick={() => p.setDraft((d) => ({ ...d, metadata: d.metadata.filter((_, j) => j !== i) }))}>Remove</button>
+              <button onClick={() => setDraft((d) => ({ ...d, metadata: d.metadata.filter((_, j) => j !== i) }))}>Remove</button>
             )}
           </div>
         );
       })}
       <button
-        onClick={() => p.setDraft((d) => ({ ...d, metadata: [...d.metadata, { key: "", value: "" }] }))}
+        onClick={() => setDraft((d) => ({ ...d, metadata: [...d.metadata, { key: "", value: "" }] }))}
         disabled={closed && unused.length === 0}
       >
         Add metadata
       </button>
+    </>
+  );
+}
+
+export function RecordPanel(p: Props) {
+  const { draft, schema, vector, open } = p;
+  const setEdge = (i: number, patch: Partial<{ to: string; weight: string }>) =>
+    p.setDraft((d) => ({ ...d, edges: d.edges.map((e, j) => (j === i ? { ...e, ...patch } : e)) }));
+
+  return (
+    <section className="record-panel" aria-label={open ? "Open record" : "New record"}>
+      <h2>{open ? `Record ${open.id}` : p.label}</h2>
+      {open?.deleted && <p className="error">deleted</p>}
+      <label>
+        ID <input value={draft.id} onChange={(e) => p.setDraft((d) => ({ ...d, id: e.target.value }))} />
+      </label>
+      {vector ? (
+        <label>
+          Vector <input value={draft.vector} onChange={(e) => p.setDraft((d) => ({ ...d, vector: e.target.value }))} />
+        </label>
+      ) : (
+        <label>
+          <input
+            type="checkbox"
+            checked={draft.directed}
+            onChange={(e) => p.setDraft((d) => ({ ...d, directed: e.target.checked }))}
+          />{" "}
+          Directed
+        </label>
+      )}
+      <MetadataFields draft={draft} setDraft={p.setDraft} schema={schema} />
       {!vector && (
         <>
           <h3>Edges</h3>

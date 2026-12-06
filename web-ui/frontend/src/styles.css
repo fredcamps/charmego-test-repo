@@ -287,3 +287,45 @@ a {
   gap: 1rem;
   align-items: start;
 }
+
+/* Graph canvas editor */
+.graph-edit-bar {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 6px 0;
+}
+.graph-edit-bar button[aria-pressed="true"] {
+  background: var(--accent-dark);
+  border-color: var(--accent-dark);
+  color: #fff;
+}
+.pending-count {
+  font-weight: 600;
+}
+.graph-problems {
+  margin: 4px 0;
+}
+.graph-canvas.mode-connect,
+.graph-canvas.mode-add {
+  cursor: crosshair;
+}
+.graph aside[aria-label="Inspector"] {
+  border: 1px solid var(--border);
+  background: var(--panel);
+  padding: 0.75rem;
+  margin-top: 0.5rem;
+}
+.graph aside button[aria-pressed="true"] {
+  background: var(--accent-dark);
+  border-color: var(--accent-dark);
+  color: #fff;
+}
+.graph-edge-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 4px 0;
+}

@@ -71,8 +71,9 @@ vi.mock("cytoscape", () => {
       add: (d: Def) => (d.group === "nodes" ? st.nodes : st.edges).set(d.data.id as string, d.data),
       layout: () => ({ run: () => st.layouts.push([...st.nodes.keys()]) }),
       fit: () => undefined,
-      on: (_e: string, _s: string, fn: typeof st.tap) => {
-        st.tap = fn;
+      // Only the node tap handler is driven here: on("tap", "node", fn).
+      on: (_e: string, s: unknown, fn?: typeof st.tap) => {
+        if (s === "node") st.tap = fn;
       },
       destroy: () => {
         st.destroyed = true;

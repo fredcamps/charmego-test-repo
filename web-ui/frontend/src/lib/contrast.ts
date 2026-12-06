@@ -32,6 +32,7 @@ export function contrastRatio(fg: string, bg: string): number {
 /** Every text-on-colour pair styles.css uses; each must reach 4.5:1. */
 export const TEXT_PAIRS: { fg: keyof typeof PALETTE; bg: keyof typeof PALETTE; use: string }[] = [
   { fg: "white", bg: "accentDark", use: ".topbar header text" },
+  { fg: "white", bg: "accentDark", use: "pressed graph mode and Pick target buttons" },
   { fg: "text", bg: "accent", use: "primary buttons" },
   { fg: "text", bg: "ok", use: ".badge.ok" },
   { fg: "white", bg: "down", use: ".badge.down and .banner" },

@@ -89,8 +89,8 @@ async function fetchRecord(ref: StoreRef, id: string, signal?: AbortSignal): Pro
   }
 }
 
-/** Fetches the server records of ids, at most GET_CONCURRENCY at a time. */
-async function fetchAll(ref: StoreRef, ids: string[], signal?: AbortSignal): Promise<Map<string, Rec | null>> {
+/** Fetches the server records of ids (null: not found), at most GET_CONCURRENCY at a time. */
+export async function fetchRecords(ref: StoreRef, ids: string[], signal?: AbortSignal): Promise<Map<string, Rec | null>> {
   const out = new Map<string, Rec | null>();
   let next = 0;
   const worker = async () => {
@@ -119,7 +119,7 @@ export async function saveEdits(
     );
   }
   const touched = [...e.pending].filter(([, p]) => p.kind !== "new").map(([id]) => id);
-  const bad = conflicts(e, await fetchAll(ref, touched, signal));
+  const bad = conflicts(e, await fetchRecords(ref, touched, signal));
   if (bad.length > 0) throw new SaveError(`${bad[0]} changed since you loaded it; reload it or discard your change.`);
   try {
     await rpc(DataService.method.batch, { store: ref, operations }, { signal });

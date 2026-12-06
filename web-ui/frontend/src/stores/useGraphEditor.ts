@@ -1,0 +1,308 @@
+import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, errorText, rpc } from "../api/rpc";
+import { QueryService, type Record as Rec, type Schema } from "../gen/charmego/v1/charmego_pb";
+import {
+  addEdge,
+  addNode,
+  currentRecords,
+  deleteNode,
+  type Edits,
+  editView,
+  noEdits,
+  pendingCount,
+  removeEdge,
+  revert,
+} from "../lib/graphEdit";
+import { fetchRecords, SaveError, saveEdits, type StoreRef } from "../lib/graphSave";
+import { draftOf, schemaProblems } from "../lib/record";
+import { edgeIdFor, rewire, type Selection } from "./GraphInspector";
+
+export type Mode = "select" | "connect" | "add";
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * Graph tab editor state: pending edits, the mode, the selection, and what canvas taps, Save and
+ * Discard do. records are the loaded records; setRecords updates them after a save; onError shows
+ * a failure that is not the save's own.
+ */
+export function useGraphEditor({
+  ref,
+  schema,
+  records,
+  setRecords,
+  onError,
+}: {
+  ref: StoreRef;
+  schema: Schema | undefined;
+  records: Map<string, Rec>;
+  setRecords: (f: (m: Map<string, Rec>) => Map<string, Rec>) => void;
+  onError: (message: string) => void;
+}) {
+  // Canvas edits, kept until Save or Discard.
+  const [edits, setEdits] = useState<Edits>(noEdits);
+  const [mode, setMode] = useState<Mode>("select");
+  const [selection, setSelection] = useState<Selection>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  // Add node: where the user clicked, while the key prompt is open.
+  const [prompt, setPrompt] = useState<{ x: number; y: number } | null>(null);
+  const [newKey, setNewKey] = useState("");
+  // Connect: the source picked first. Pick target: the edge being rewired by a click.
+  const [connectFrom, setConnectFrom] = useState<string | null>(null);
+  const [picking, setPicking] = useState<string | null>(null);
+  // Canvas positions of nodes added by a click.
+  const [positions, setPositions] = useState<Map<string, { x: number; y: number }>>(new Map());
+  // The latest edits, for actions that finish after a Get; and whether a save is running.
+  const editsRef = useRef(edits);
+  editsRef.current = edits;
+  const savingRef = useRef(false);
+
+  const graph = useMemo(() => editView(edits, records), [edits, records]);
+  const count = pendingCount(edits);
+  // Schema problems of every new or changed record; Save waits until there are none.
+  const problems = useMemo(
+    () =>
+      [...edits.pending].flatMap(([id, p]) =>
+        p.kind === "deleted" ? [] : schemaProblems(draftOf(p.record), schema).map((m) => `${id}: ${m}`),
+      ),
+    [edits, schema],
+  );
+  const minWeight = Math.max(1, schema?.edges?.minWeight ?? 1);
+
+  // Esc cancels a connect or a target pick in progress.
+  useEffect(() => {
+    if (connectFrom === null && picking === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      setConnectFrom(null);
+      setPicking(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [connectFrom, picking]);
+
+  const changeMode = (m: Mode) => {
+    setMode(m);
+    setConnectFrom(null);
+    setPicking(null);
+    setPrompt(null);
+    setEditError(null);
+  };
+
+  // While a save runs the canvas does not take edits: Save clears pending when it succeeds.
+  const edit = (next: Edits, select?: Selection) => {
+    if (savingRef.current) return;
+    editsRef.current = next;
+    setEdits(next);
+    if (select !== undefined) setSelection(select);
+    setEditError(null);
+    setSaveError(null);
+  };
+  // Runs a graphEdit action; its refusal ("Record x not found") shows inline.
+  const tryEdit = (fn: () => Edits, select?: Selection) => {
+    try {
+      edit(fn(), select);
+    } catch (err) {
+      setEditError(message(err));
+    }
+  };
+
+  // A node on the canvas that exists: loaded or new, and not pending deletion.
+  const onCanvas = (id: string) => {
+    const kind = edits.pending.get(id)?.kind;
+    return kind === "new" || (kind !== "deleted" && records.has(id));
+  };
+  // Edge targets are on the canvas or confirmed by Get.
+  const checkTarget = (id: string): string | null | Promise<string | null> => {
+    if (onCanvas(id)) return null;
+    if (edits.pending.get(id)?.kind === "deleted") return `Record ${id} not found`;
+    return rpc(QueryService.method.get, { store: ref, id }).then(
+      (res) => (res.record ? null : `No record ${id}`),
+      (err) => (err instanceof ApiError && err.code === "NOT_FOUND" ? `No record ${id}` : errorText(err)),
+    );
+  };
+  const withTarget = (id: string, then: () => void) => {
+    const r = checkTarget(id);
+    const done = (err: string | null) => (err === null ? then() : setEditError(err));
+    if (r instanceof Promise) void r.then(done);
+    else done(r);
+  };
+
+  const tapNode = (id: string) => {
+    if (picking !== null) {
+      const edgeId = picking;
+      withTarget(id, () => {
+        setPicking(null);
+        try {
+          const r = rewire(editsRef.current, records, edgeId, id);
+          edit(r.edits, { kind: "edge", id: r.edgeId });
+        } catch (err) {
+          setEditError(message(err));
+        }
+      });
+      return;
+    }
+    if (mode !== "connect") {
+      setSelection({ kind: "node", id });
+      return;
+    }
+    if (connectFrom === null) {
+      if (onCanvas(id)) {
+        setConnectFrom(id);
+        setEditError(null);
+      } else setEditError(`Record ${id} not found`);
+      return;
+    }
+    if (id === connectFrom) return;
+    const from = connectFrom;
+    withTarget(id, () => {
+      setConnectFrom(null);
+      try {
+        const next = addEdge(editsRef.current, records, from, id, minWeight);
+        edit(next, { kind: "edge", id: edgeIdFor(currentRecords(next, records), from, id) });
+      } catch (err) {
+        setEditError(message(err));
+      }
+    });
+  };
+
+  const tapBackground = (pos: { x: number; y: number }) => {
+    if (mode === "add") {
+      setPrompt(pos);
+      setNewKey("");
+      setEditError(null);
+    } else if (mode === "select") setSelection(null);
+  };
+
+  const submitNewNode = (e: FormEvent) => {
+    e.preventDefault();
+    if (!prompt) return;
+    const id = newKey.trim();
+    const at = prompt;
+    try {
+      edit(addNode(edits, records, id, schema?.edges?.directed ?? false, {}), { kind: "node", id });
+      setPositions((m) => new Map(m).set(id, at));
+      setPrompt(null);
+    } catch (err) {
+      setEditError(message(err));
+    }
+  };
+
+  const deleteSelection = () => {
+    if (selection === null) return;
+    if (selection.kind === "node") tryEdit(() => deleteNode(edits, records, selection.id));
+    else tryEdit(() => removeEdge(edits, records, selection.id), null);
+  };
+
+  const discard = () => {
+    setEdits(noEdits);
+    setPositions(new Map());
+    setConfirmDiscard(false);
+    setSaveError(null);
+    setEditError(null);
+    setConnectFrom(null);
+    setPicking(null);
+  };
+
+  const save = async () => {
+    savingRef.current = true;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const sent = edits;
+      const { saved, deleted } = await saveEdits(ref, sent);
+      // Show what was saved at once, then re-read it: the server normalizes metadata.
+      setRecords((m) => {
+        const n = new Map(m);
+        for (const id of saved) n.set(id, sent.pending.get(id)!.record);
+        for (const id of deleted) n.delete(id);
+        return n;
+      });
+      setEdits(noEdits);
+      setPositions(new Map());
+      setConfirmDiscard(false);
+      try {
+        const got = await fetchRecords(ref, saved);
+        setRecords((m) => {
+          const n = new Map(m);
+          for (const [id, r] of got) {
+            if (r) n.set(id, r);
+            else n.delete(id);
+          }
+          return n;
+        });
+      } catch (err) {
+        onError(errorText(err));
+      }
+    } catch (err) {
+      setSaveError(err instanceof SaveError ? err.message : errorText(err));
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+
+  // The inspected element, while it is still on the canvas.
+  const shown: Selection =
+    selection === null
+      ? null
+      : selection.kind === "node"
+        ? graph.nodes.some((n) => n.id === selection.id)
+          ? selection
+          : null
+        : graph.edges.some((x) => x.id === selection.id)
+          ? selection
+          : null;
+  const inspected = shown?.kind === "node" ? (edits.pending.get(shown.id)?.record ?? records.get(shown.id)) : undefined;
+
+  // Another store starts with no edits.
+  useEffect(() => {
+    setEdits(noEdits);
+    setPositions(new Map());
+    setSelection(null);
+    setMode("select");
+    setConnectFrom(null);
+    setPicking(null);
+    setPrompt(null);
+    setSaveError(null);
+    setEditError(null);
+    setConfirmDiscard(false);
+  }, [ref]);
+
+  return {
+    graph,
+    edits,
+    mode,
+    changeMode,
+    selection: shown,
+    inspected,
+    count,
+    problems,
+    saving,
+    saveError,
+    editError,
+    confirmDiscard,
+    setConfirmDiscard,
+    discard,
+    save,
+    prompt,
+    setPrompt,
+    newKey,
+    setNewKey,
+    submitNewNode,
+    connectFrom,
+    picking,
+    setPicking,
+    positions,
+    tapNode,
+    tapBackground,
+    tapEdge: (id: string) => setSelection({ kind: "edge", id }),
+    deleteSelection,
+    edit,
+    revert: (id: string) => edit(revert(edits, id)),
+    checkTarget,
+  };
+}

@@ -1,4 +1,4 @@
-import { act, render } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { GraphEdge, GraphNode } from "../lib/graph";
 import { GraphView } from "./GraphView";
@@ -8,6 +8,8 @@ const state = vi.hoisted(() => ({
   nodes: new Map<string, { x: number; y: number }>(),
   edges: new Set<string>(),
   layouts: [] as { name: string; ids: string[] }[],
+  core: null as unknown,
+  handlers: new Map<string, (ev: unknown) => void>(),
 }));
 
 vi.mock("cytoscape", () => {
@@ -49,11 +51,18 @@ vi.mock("cytoscape", () => {
       else state.edges.add(d.data.id);
     },
     layout: (o: { name: string }) => ({ run: () => state.layouts.push({ name: o.name, ids: [...state.nodes.keys()] }) }),
-    on: () => undefined,
+    // on(event, handler) or on(event, selector, handler)
+    on: (...args: unknown[]) => {
+      state.handlers.set(args.slice(0, -1).join(" "), args[args.length - 1] as (ev: unknown) => void);
+    },
     fit: () => undefined,
     destroy: () => undefined,
   });
-  return { default: Object.assign(core, { use: () => undefined }) };
+  const make = () => {
+    state.core = core();
+    return state.core;
+  };
+  return { default: Object.assign(make, { use: () => undefined }) };
 });
 
 beforeEach(() => {
@@ -62,6 +71,7 @@ beforeEach(() => {
   state.nodes.clear();
   state.edges.clear();
   state.layouts = [];
+  state.handlers.clear();
 });
 afterEach(() => vi.useRealTimers());
 
@@ -137,4 +147,48 @@ test("status classes are applied and removed", () => {
   expect(has("c", "deleted")).toBe(true);
   rerender(<GraphView {...props} />);
   expect(has("c", "deleted")).toBe(false);
+});
+
+test("a node added by a click goes to its pending position without a layout", () => {
+  const { rerender } = render(<GraphView {...base} nodes={[node("a")]} edges={[]} />);
+  expect(state.layouts).toHaveLength(1);
+  const pending = new Map([["n", { x: 40, y: 50 }]]);
+  rerender(<GraphView {...base} nodes={[node("a"), node("n")]} edges={[]} pending={pending} />);
+  expect(state.nodes.get("n")).toEqual({ x: 40, y: 50 });
+  expect(state.layouts).toHaveLength(1);
+});
+
+test("the first node of an empty canvas added by a click gets no layout", () => {
+  render(<GraphView {...base} nodes={[node("n")]} edges={[]} pending={new Map([["n", { x: 5, y: 6 }]])} />);
+  expect(state.nodes.get("n")).toEqual({ x: 5, y: 6 });
+  expect(state.layouts).toHaveLength(0);
+});
+
+test("taps go to the node, edge and background callbacks", () => {
+  const onSelect = vi.fn();
+  const onTapEdge = vi.fn();
+  const onTapBackground = vi.fn();
+  render(<GraphView nodes={[]} edges={[]} onSelect={onSelect} onTapEdge={onTapEdge} onTapBackground={onTapBackground} />);
+  const target = (id: string) => ({ id: () => id });
+  state.handlers.get("tap node")!({ target: target("a") });
+  state.handlers.get("tap edge")!({ target: target("e") });
+  state.handlers.get("tap")!({ target: target("a"), position: { x: 1, y: 2 } });
+  expect(onTapBackground).not.toHaveBeenCalled();
+  state.handlers.get("tap")!({ target: state.core, position: { x: 1, y: 2 } });
+  expect(onSelect).toHaveBeenCalledWith("a");
+  expect(onTapEdge).toHaveBeenCalledWith("e");
+  expect(onTapBackground).toHaveBeenCalledWith({ x: 1, y: 2 });
+});
+
+test("Delete and Backspace on the canvas delete in select mode only", () => {
+  const onDeleteKey = vi.fn();
+  const { rerender } = render(<GraphView {...base} nodes={[]} edges={[]} onDeleteKey={onDeleteKey} />);
+  const canvas = screen.getByRole("img", { name: "Graph" });
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  fireEvent.keyDown(canvas, { key: "Backspace" });
+  fireEvent.keyDown(canvas, { key: "a" });
+  expect(onDeleteKey).toHaveBeenCalledTimes(2);
+  rerender(<GraphView {...base} nodes={[]} edges={[]} onDeleteKey={onDeleteKey} mode="connect" />);
+  fireEvent.keyDown(canvas, { key: "Delete" });
+  expect(onDeleteKey).toHaveBeenCalledTimes(2);
 });
