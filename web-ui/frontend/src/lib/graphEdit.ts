@@ -23,21 +23,91 @@ function current(e: Edits, loaded: Map<string, Rec>, id: string): Rec | undefine
   return e.pending.get(id)?.record ?? loaded.get(id);
 }
 
-/** Applies change to a copy of record id (which must exist and not be pending deleted). */
+/**
+ * Applies change to a copy of record id (which must exist and not be pending deleted).
+ * The copy starts from the record with the mirrors of other pending undirected edits applied, and
+ * afterwards the mirrors of this record's undirected edits are applied to the other pending
+ * records, so pending records are always what should be written (the server's Update replaces a
+ * node's relations and their mirrors). No other record is added to pending; base is the loaded record.
+ */
 function touch(e: Edits, loaded: Map<string, Rec>, id: string, change: (r: Rec) => void): Edits {
   const p = e.pending.get(id);
   const from = p?.record ?? loaded.get(id);
   if (!from || p?.kind === "deleted") throw new Error(`Record ${id} not found`);
-  const record = clone(RecordSchema, from);
+  const record = clone(RecordSchema, withMirrors(from, mirrorDiffs(e), true));
   change(record);
+  return settle(e, loaded, id, { kind: p?.kind === "new" ? "new" : "changed", record });
+}
+
+/** Stores entry as id's pending entry (recording base once) and mirrors its edits onto the other pending records. */
+function settle(e: Edits, loaded: Map<string, Rec>, id: string, entry: { kind: PendingKind; record: Rec }): Edits {
   const pending = new Map(e.pending);
-  pending.set(id, { kind: p?.kind === "new" ? "new" : "changed", record });
+  pending.set(id, entry);
   let base = e.base;
-  if (p?.kind !== "new" && !base.has(id)) {
+  const was = loaded.get(id);
+  if (entry.kind !== "new" && was && !base.has(id)) {
     base = new Map(base);
-    base.set(id, from);
+    base.set(id, was);
   }
-  return { ...e, pending, base };
+  const next = { ...e, pending, base };
+  const diff = mirrorDiffs(next).get(id);
+  if (diff) {
+    const only = new Map([[id, diff]]);
+    for (const [t, q] of next.pending) {
+      if (t === id || q.kind === "deleted") continue;
+      const r = withMirrors(q.record, only, true);
+      if (r !== q.record) pending.set(t, { ...q, record: r });
+    }
+  }
+  return next;
+}
+
+/**
+ * For each pending undirected record, the targets whose edge differs from its base (or from no
+ * edges, for a new record): the new weight, or undefined when the edge was removed.
+ */
+function mirrorDiffs(e: Edits): Map<string, Map<string, number | undefined>> {
+  const out = new Map<string, Map<string, number | undefined>>();
+  for (const [id, p] of e.pending) {
+    if (p.record.directed) continue;
+    const now = weightsByTarget(p.record);
+    const before = e.base.get(id);
+    const was = before ? weightsByTarget(before) : new Map<string, number>();
+    const diff = new Map<string, number | undefined>();
+    for (const t of new Set([...now.keys(), ...was.keys()])) {
+      if (t !== id && now.get(t) !== was.get(t)) diff.set(t, now.get(t));
+    }
+    if (diff.size > 0) out.set(id, diff);
+  }
+  return out;
+}
+
+/**
+ * r with its mirror entries matched to diffs (only when r is undirected): an entry back to a
+ * source is removed when the source dropped the edge, else gets the source's weight; with add, a
+ * missing entry is added. Returns r itself when nothing changes, else a copy.
+ */
+function withMirrors(r: Rec, diffs: Map<string, Map<string, number | undefined>>, add: boolean): Rec {
+  if (r.directed) return r;
+  let out = r;
+  for (const [src, diff] of diffs) {
+    if (src === r.id || !diff.has(r.id)) continue;
+    const w = diff.get(r.id);
+    const has = out.edges.some((x) => x.to === src);
+    if (w === undefined) {
+      if (!has) continue;
+      if (out === r) out = clone(RecordSchema, r);
+      out.edges = out.edges.filter((x) => x.to !== src);
+    } else if (has) {
+      if (out.edges.every((x) => x.to !== src || x.weight === w)) continue;
+      if (out === r) out = clone(RecordSchema, r);
+      for (const x of out.edges) if (x.to === src) x.weight = w;
+    } else if (add) {
+      if (out === r) out = clone(RecordSchema, r);
+      out.edges.push(create(EdgeSchema, { to: src, weight: w }));
+    }
+  }
+  return out;
 }
 
 export function addNode(
@@ -107,8 +177,18 @@ export function setEdgeWeight(e: Edits, loaded: Map<string, Rec>, edgeId: string
 
 export function retargetEdge(e: Edits, loaded: Map<string, Rec>, edgeId: string, to: string): Edits {
   const { owner, other } = listing(e, loaded, edgeId);
+  // One relation per target: an existing edge to `to` is merged into the retargeted one, which keeps its weight.
   return touch(e, loaded, owner, (r) => {
-    for (const x of r.edges) if (x.to === other) x.to = to;
+    if (other === to) return;
+    let placed = false;
+    r.edges = r.edges.filter((x) => {
+      if (x.to === to) return false;
+      if (x.to !== other) return true;
+      if (placed) return false;
+      x.to = to;
+      placed = true;
+      return true;
+    });
   });
 }
 
@@ -125,14 +205,7 @@ export function deleteNode(e: Edits, loaded: Map<string, Rec>, id: string): Edit
   if (p?.kind === "new") return revert(e, id);
   const from = p?.record ?? loaded.get(id);
   if (!from) throw new Error(`Record ${id} not found`);
-  const pending = new Map(e.pending);
-  pending.set(id, { kind: "deleted", record: from });
-  let base = e.base;
-  if (!base.has(id)) {
-    base = new Map(base);
-    base.set(id, from);
-  }
-  return { ...e, pending, base };
+  return settle(e, loaded, id, { kind: "deleted", record: withMirrors(from, mirrorDiffs(e), true) });
 }
 
 /** Drops the pending entry (and base) of id only; other records that reference it are untouched. */
@@ -147,33 +220,16 @@ export function revert(e: Edits, id: string): Edits {
 
 /**
  * Loaded records with pending applied (deleted ones included, for display), then new records.
- * The server mirrors undirected edges, so where a pending undirected record changed or removed an
- * edge to another undirected record, that record's mirror entry is adjusted to match (on a copy;
- * it is not added to pending). Only edges that differ from the pending record's base are mirrored.
+ * The server mirrors undirected edges, so a loaded undirected record's entry back to a pending
+ * undirected record that changed or removed that edge is matched to it (on a copy; it is not
+ * added to pending). Pending records already hold their mirrors.
  */
 export function currentRecords(e: Edits, loaded: Map<string, Rec>): Rec[] {
-  const out = new Map<string, Rec>();
-  for (const [id, r] of loaded) out.set(id, e.pending.get(id)?.record ?? r);
-  for (const [id, p] of e.pending) if (!loaded.has(id)) out.set(id, p.record);
-  const copied = new Set<string>();
-  for (const [id, p] of e.pending) {
-    const before = e.base.get(id);
-    if (p.kind === "new" || !before || p.record.directed) continue;
-    const now = weightsByTarget(p.record);
-    const was = weightsByTarget(before);
-    for (const t of new Set([...now.keys(), ...was.keys()])) {
-      if (t === id || now.get(t) === was.get(t)) continue;
-      const other = out.get(t);
-      if (!other || other.directed || !other.edges.some((x) => x.to === id)) continue;
-      const mirror = copied.has(t) ? other : clone(RecordSchema, other);
-      copied.add(t);
-      const w = now.get(t);
-      if (w === undefined) mirror.edges = mirror.edges.filter((x) => x.to !== id);
-      else for (const x of mirror.edges) if (x.to === id) x.weight = w;
-      out.set(t, mirror);
-    }
-  }
-  return [...out.values()];
+  const diffs = mirrorDiffs(e);
+  const out: Rec[] = [];
+  for (const [id, r] of loaded) out.push(e.pending.get(id)?.record ?? withMirrors(r, diffs, false));
+  for (const [id, p] of e.pending) if (!loaded.has(id)) out.push(p.record);
+  return out;
 }
 
 function weightsByTarget(r: Rec): Map<string, number> {

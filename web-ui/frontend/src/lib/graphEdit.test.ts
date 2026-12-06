@@ -172,6 +172,54 @@ describe("mirrored undirected pair (both loaded, both list each other)", () => {
   });
 });
 
+describe("the other end of an undirected edge, edited later, is written with the mirror", () => {
+  const pair = () => loadedOf(node("a", false, [["b", 1]]), node("b", false, [["a", 1]]));
+
+  test("removeEdge then setMetadata on the other end", () => {
+    const loaded = pair();
+    const e = setMetadata(removeEdge(noEdits, loaded, u("a", "b")), loaded, "b", { k: "v" });
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([]);
+    expect(edgesTo(e.base.get("b"))).toEqual([["a", 1]]);
+    expect(editView(e, loaded).edges).toEqual([]);
+  });
+
+  test("setEdgeWeight then setMetadata on the other end", () => {
+    const loaded = pair();
+    const e = setMetadata(setEdgeWeight(noEdits, loaded, u("a", "b"), 6), loaded, "b", {});
+    expect(edgesTo(e.pending.get("a")?.record)).toEqual([["b", 6]]);
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 6]]);
+  });
+
+  test("addEdge on an unmirrored pair then setMetadata on the target", () => {
+    const loaded = loadedOf(node("a", false), node("b", false));
+    const e = setMetadata(addEdge(noEdits, loaded, "a", "b", 2), loaded, "b", {});
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([["a", 2]]);
+    expect(editView(e, loaded).edges).toHaveLength(1);
+  });
+
+  test("other end already pending, then the edge is removed: its pending record follows, nothing else is added", () => {
+    const loaded = loadedOf(...pair().values(), node("c", false));
+    let e = setMetadata(noEdits, loaded, "b", { k: "v" });
+    e = removeEdge(e, loaded, u("a", "b"));
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([]);
+    expect(e.pending.get("b")?.record.metadata).toEqual({ k: "v" });
+    expect([...e.pending.keys()].sort()).toEqual(["a", "b"]);
+  });
+
+  test("directed ends are not mirrored", () => {
+    const loaded = loadedOf(node("a", false), node("b", true));
+    const e = setMetadata(addEdge(noEdits, loaded, "a", "b", 2), loaded, "b", {});
+    expect(edgesTo(e.pending.get("b")?.record)).toEqual([]);
+  });
+});
+
+test("retargetEdge onto an already-listed target merges into one edge with the retargeted weight", () => {
+  const loaded = loadedOf(node("a", true, [["b", 1], ["c", 2]]), node("b", true), node("c", true));
+  const e = retargetEdge(noEdits, loaded, d("a", "b"), "c");
+  expect(edgesTo(e.pending.get("a")?.record)).toEqual([["c", 1]]);
+  expect(editView(e, loaded).edges).toEqual([{ id: d("a", "c"), source: "a", target: "c", weight: 1, directed: true }]);
+});
+
 describe("deleteNode", () => {
   test("marks it deleted; edges into it are deleted and their sources stay unpending", () => {
     const loaded = loadedOf(node("a", true, [["x", 1]]), node("x", true, [["b", 1]]), node("b", true));
