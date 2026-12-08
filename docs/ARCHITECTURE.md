@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.5)
+# CharmeGo target architecture (v7.6)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,17 +10,15 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.4
+## Changes from v7.5
 
-v7.5 fixes five gaps found in a second review of the vector tier.
+v7.6 settles three edge cases found in a third review of the vector tier.
 
 | # | Change | Gap it closes |
 |---|---|---|
-| G1 | Segment count throttles **writes**, never reads: slow down at 6 segments, hold to the merge rate at 8, stop at 12. A full memtable becomes immutable and stays searchable in RAM while its segment is built. Bulk ingest builds large segments directly | "A merge is forced before a 9th is searchable" either stalled the shard or hid committed vectors |
-| G2 | Shard merge needs the parents to hold ≤ 6 segments together. Delete arrays are per (shard, segment). STANDALONE inherited segments keep their parent's LSN space and are mapped by the fence | A merged child could start with 16 segments; children sharing a segment need separate deletes; a child's Raft index is not comparable with its parent's |
-| G3 | ID index per segment (sorted `(internal_id, slot)`); `Get`, updates, F1 and F2 resolve versions through it and apply the visibility rule | F1 read sectors "directly", but nothing mapped an ID to its slots or checked versions |
-| G4 | Side indexes are built at seal and at merge for every attribute in WRITE_ONLY or later; the registry records them; a segment without the needed index falls back to F2 and is never skipped | A segment sealed during a backfill could miss its side index and be skipped silently |
-| G5 | F2 slices are projected once per segment into a dense slot bitset (pooled); F2 has a byte budget per query | Checking a Roaring bitmap on every hop was slow; shipping had no limit |
+| H1 | Queries can filter only on attributes in the PUBLIC schema state. STANDALONE stores support F3 and F4, which run on the shard. Each segment has a metadata column file. A segment missing a side index falls back to F2 in HYBRID stores and to a scan of its metadata columns in STANDALONE stores | F2 needs the DB group's indexes, which STANDALONE stores do not have; where record metadata lives on a shard was not stated |
+| H2 | A child flattens an inherited STANDALONE segment once, when it mounts it: versions alive at the fence become visible from the child's start, versions deleted before it become dead | Chained splits would have needed a chain of fence mappings on every read |
+| H3 | Maximum segment size of 4M vectors (split threshold / 2.5), for bulk builds and merges | One 8M-vector bulk segment inherited by both children of a split was expensive to rewrite; a 2M cap would hold a full shard at the write throttle |
 
 ## Blueprint
 
@@ -49,9 +47,9 @@ v7.5 fixes five gaps found in a second review of the vector tier.
 │ SCOPE: every query and transaction stays inside ONE database (no cross-database joins or txns)   │
 │ STORE MODES (catalog-enforced, immutable per store):                                             │
 │  ├── HYBRID     : graph + metadata + vectors; ordered by DB_LSN; all writes via the DB group     │
-│  └── STANDALONE : vectors + unindexed metadata; Path A bulk ingest; ordered per shard raft_index │
+│  └── STANDALONE : vectors + metadata kept on the shards; Path A bulk ingest; per-shard raft_index│
 │ VECTOR ENGINES: `diskann` (durable, default) | `hnsw` (in RAM; recovered from Raft snapshots)    │
-│ FILTER PLANNER (hybrid):                                                                         │
+│ FILTER PLANNER (PUBLIC attributes only; HYBRID has F1–F4, STANDALONE has F3 and F4):             │
 │  F1 ≤512 IDs      → resolve each ID's versions (memtable + per-segment ID index), keep the       │
 │                     one visible at X, read its sector → exact f32 distances                      │
 │  F2 513..1M IDs   → Roaring64 sliced by vbucket range → projected once per segment into a        │
@@ -59,7 +57,8 @@ v7.5 fixes five gaps found in a second review of the vector tier.
 │  F3 declared attrs→ per-segment side indexes (bitmaps for equality, sorted columns for           │
 │                     ranges) checked during beam search; Filtered-Vamana labels only for          │
 │                     low-cardinality equality attributes that existed when the segment sealed;    │
-│                     a segment without the needed index falls back to F2, never skipped           │
+│                     a segment without the needed index is never skipped: HYBRID falls back       │
+│                     to F2, STANDALONE scans that segment's metadata columns                      │
 │  F4 >1M/unbounded → beam search + post-filter with adaptive oversampling → may set degraded      │
 │ READ ROUTING: no token → snapshot point X chosen by ReadIndex (leader lease read = optional      │
 │               fast path); then any replica with applied_lsn ≥ X may serve; deadline 30 s         │
@@ -128,8 +127,10 @@ v7.5 fixes five gaps found in a second review of the vector tier.
       Later merges inside each child rewrite shared segments into child-owned ones.
       Until then, out-of-range nodes of an inherited segment still route the search but are
       never returned; its search list is doubled; inherited segments go first in the merge queue.
-      STANDALONE: an inherited segment keeps its parent's LSN space; the child treats every
-      version at or before F as visible from child_start_index. HYBRID has one DB_LSN space.
+      STANDALONE: when a child mounts an inherited segment it flattens the history once: every
+      version alive at F becomes visible from child_start_index, every version deleted before F
+      becomes dead. The mount keeps no parent LSNs, so chained splits need no fence chains.
+      HYBRID has one DB_LSN space and needs no flattening.
   MERGE PROTOCOL: same steps with two parents and one child (the child references both parents'
   segments; no rebuild). Precondition: the parents hold ≤ 6 segments together; otherwise they
   compact first.
@@ -148,6 +149,8 @@ v7.5 fixes five gaps found in a second review of the vector tier.
 │   {f32 vector, neighbor ids, begin_lsn, Filtered-Vamana labels}; PQ codes + entry points in RAM  │
 │ • ID INDEX per segment (immutable file): sorted (internal_id, slot); used by Get, updates,       │
 │   F1 and F2                                                                                      │
+│ • METADATA COLUMNS per segment (immutable file): each slot's record metadata; returned in        │
+│   hits and scanned by the STANDALONE filter fallback                                             │
 │ • DELETE ARRAY per (shard, segment), off-heap: slot → end_lsn. Keyed by slot, so several         │
 │   versions of one id stay distinct; per shard, so children sharing a segment delete separately   │
 │ • SIDE INDEXES per segment (immutable files beside it): bitmaps and sorted columns per           │
@@ -158,12 +161,13 @@ v7.5 fixes five gaps found in a second review of the vector tier.
 │   per search-list entry (list ≥ top_k) per segment; exact distances come from those same reads   │
 │ • TIERED MERGE (FreshDiskANN StreamingMerge): merge segments of similar size (ratio 4), drop     │
 │   versions below the GC horizon, patch the graph instead of rebuilding; inherited segments       │
-│   first; merges get more I/O as the segment count grows                                          │
+│   first; merges get more I/O as the segment count grows. No segment grows past 4M vectors        │
+│   (split threshold / 2.5), so a full shard holds at most 3 full-size segments                    │
 │ • BACKPRESSURE ON WRITES, NEVER ON READS: every applied version is searchable (memtable,         │
 │   immutable memtable or segment). Writes slow down at 6 segments, are held to the merge rate     │
 │   at 8, and stop at 12                                                                           │
-│ • BULK INGEST (Path A): large batches are built straight into one large segment, not through     │
-│   memtables                                                                                      │
+│ • BULK INGEST (Path A): large batches are built straight into segments of up to 4M vectors,      │
+│   not through memtables                                                                          │
 │ • PQ codebook per store (32–64 B per vector), used for navigation only; new codebook versions    │
 │   apply to newly sealed or merged segments; drift monitor → retrain                              │
 │ • `hnsw` engine: memtable only, no segments; vectors + serialized graph are part of the Raft     │
@@ -250,11 +254,14 @@ v7.5 fixes five gaps found in a second review of the vector tier.
 | 21 | Cross-database work | Not supported | Cross-database transactions | Applications that need it must coordinate themselves. |
 | 22 | Snapshot point of a read without a token | ReadIndex; leader lease read as an optional fast path | Any caught-up voter, or leader only | One round trip to the leader per such read on followers; lease reads depend on bounded clock drift. |
 | 23 | `hnsw` engine durability | Part of the Raft snapshot; `durability = none` only on a single node | Rebuild from the log, or always empty after restart | Snapshots of `hnsw` stores are as large as their vectors plus graph. |
-| 24 | Filters on sealed segments | Immutable side indexes per segment; labels only for low-cardinality equality attributes; fall back to F2 when an index is missing | Labels for every attribute, or always shipping ID bitmaps from the DB group | Extra files per segment and a backfill when an attribute is added; slower queries on segments still waiting for it. |
+| 24 | Filters on sealed segments | Immutable side indexes per segment; labels only for low-cardinality equality attributes; when an index is missing, fall back to F2 (HYBRID) or a metadata scan (STANDALONE) | Labels for every attribute, or always shipping ID bitmaps from the DB group | Extra files per segment and a backfill when an attribute is added; slower queries on segments still waiting for it. |
 | 25 | Too many segments | Throttle writes (6 / 8 / 12); reads always see every applied version | A hard limit on searchable segments | Ingestion slows to the merge rate under sustained load; queries get slower before writes stop. |
 | 26 | Deletes on shared segments | Delete array per (shard, segment) | One delete array inside the segment | One array per referencing shard, copied at split. |
 | 27 | Finding a vector by ID | Immutable sorted ID index per segment | A global ID → location map | A lookup probes the memtable and each segment (a binary search per segment). |
-| 28 | LSN spaces in STANDALONE stores | Inherited segments keep the parent's space, mapped by the fence | Rewriting LSNs at split | Reads older than the split point cannot be served by a child; tokens already translate to `child_start_index`. |
+| 28 | LSN spaces in STANDALONE stores | Flatten at mount: alive at the fence → visible from the child's start; deleted before it → dead | Rewriting LSNs inside the shared segment, or walking fence chains at read time | A child cannot serve reads older than its own start; tokens already translate to `child_start_index`. |
+| 29 | Maximum segment size | 4M vectors (split threshold / 2.5), for bulk builds and merges | Unbounded segments, or a 2M cap | A full shard keeps up to 3 full-size segments that never merge together. Each child of a split rewrites only its half (≤ 2M vectors). |
+| 30 | Filters in STANDALONE stores | F3 and F4, evaluated on the shard | No filters, or indexes on a DB group | Filters by ID set (F1, F2) need a HYBRID store. |
+| 31 | When an attribute becomes filterable | Only in the PUBLIC schema state | As soon as some segments have its index | A new filter attribute is unusable until its backfill has been validated on every segment. |
 
 ## Invariants
 
@@ -303,9 +310,13 @@ The spec proves these; the simulator checks them.
     because an index is missing; it falls back to a slower exact path.
 19. **One LSN space per comparison.** Versions are compared with a read
     point only inside one LSN space; an inherited STANDALONE segment is
-    mapped through its fence.
+    flattened when mounted and keeps no parent LSNs.
 20. **Separate deletes.** A delete recorded by one shard never hides a
     vector from another shard that shares the segment.
+21. **Public filters only.** A query filters only on attributes whose
+    schema state is PUBLIC.
+22. **Segment size bound.** No segment exceeds the maximum segment size,
+    whether built by a seal, a merge or a bulk load.
 
 ## Defaults and SLO assumptions
 
@@ -325,6 +336,7 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | Memtable seal | 1M vectors or 1 GiB |
 | PQ code size | 32–64 B per vector; trained at the first seal |
 | Tiered merge | size ratio 4; inherited segments first |
+| Maximum segment size | 4M vectors (about 16 GB of sectors) = split threshold / 2.5 |
 | Write backpressure by segments per shard | slow at 6, merge rate at 8, stop at 12 |
 | Immutable memtables waiting for a seal | at most 2 per shard |
 | Sustained ingest per shard | 5k vectors/s (bounded by segment builds; bursts go to the memtable queue) |
@@ -345,8 +357,8 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | **M1** Runtime abstraction | `sim.Runtime`, the linter, a simulator covering single-node crashes and full disks | All packages (inject the runtime) |
 | **M2** Durable ordered log | One log per database, archive with outage policy, backup and PITR, a resumable `Watch`, audit log | `vector/wal` framing, `changefeed` |
 | **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
-| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, write backpressure, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index and side indexes, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
-| **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with backpressure, split and merge with shared segments, per-shard delete arrays, LSN-space mapping and chained tokens, segment registry, filter paths F1–F4 | `sssp` and `olap` stay on learners |
+| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, write backpressure, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
+| **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with backpressure, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F4 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
 
 ## Open questions
