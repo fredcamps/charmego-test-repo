@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.10)
+# CharmeGo target architecture (v7.11)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,18 +10,14 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.9
+## Changes from v7.10
 
-v7.10 folds in five points from a sixth review. Three of them came from
-combining fixes made in earlier versions.
+v7.11 folds in two points from a seventh review.
 
 | # | Change | Gap it closes |
 |---|---|---|
-| N1 | Writes to a store are slowed from 1 s of outbox lag. A read waits for `applied_lsn ≥ X` up to its own deadline, at most 5 s. The throttle threshold is always below the read wait | Reads failed after 2 s while writes were not throttled until 5 s of lag |
-| N2 | The AdvanceLSN watermark is repeated until acknowledged, and a new shard leader or a waiting read can request it | On an idle database, a watermark lost with a shard leader was never sent again |
-| N3 | Each segment keeps a slot → `internal_id` array in pinned RAM | The lazy F2 check needed the sector to learn the ID, which defeats checking the filter before reading |
-| N4 | The registry holds one content hash per segment id; the first valid registration wins. A local fallback build is provisional. Deletes cross replicas and shards as (`internal_id`, `begin_lsn`, `end_lsn`) | Two local builds of one segment had different checksums and different slot numbers under one id |
-| N5 | The off-heap pool has a pinned part and an evictable part. A segment is mounted only after its pinned bytes are reserved; pinned bytes per node are the placement measure | Sector traffic on one store could evict another store's PQ codes |
+| P1 | Replacement mounts (seal, merge, vacuum, switching a provisional build for the registered file) reuse the pinned bytes of what they replace and use a maintenance reserve while old and new overlap. Admission control applies only to new mounts | On a node with a full pinned pool, the mount that would free a memtable was refused |
+| P2 | Each shard replica keeps a local segment manifest with a checksum and a provisional flag per file. The log is truncated past a seal only once the segment is durable and listed. If no registered file appears, a provisional build may be registered | A replica that restarted with a provisional build and a truncated log could not start |
 
 ## Blueprint
 
@@ -100,7 +96,7 @@ combining fixes made in earlier versions.
 │   that advances the schema state                                                                 │
 │ • Segment builds: the PD picks one builder per shard, a learner or the least-loaded voter,       │
 │   not the leader                                                                                 │
-│ • Placement measure: pinned off-heap bytes per node; a node without room refuses a mount         │
+│ • Placement measure: pinned off-heap bytes per node; a node without room refuses a NEW mount     │
 │ • PQ codebook per store: trained at the first seal; retrained on drift; versions distributed     │
 │ • Schema lease (10 s) + online DDL: DELETE_ONLY→WRITE_ONLY→BACKFILL→VALIDATE→PUBLIC;             │
 │   advances to N+1 only after every DB group and shard acks N  (≤2 live schema versions)          │
@@ -171,6 +167,10 @@ combining fixes made in earlier versions.
 │   builds S, registers its content hash and ships it; replicas keep the immutable memtable        │
 │   until S arrives. A local fallback build is provisional: used only by its replica, never        │
 │   shipped, and replaced by the registered file. Raft snapshots reference segments by id          │
+│ • Each replica keeps a local SEGMENT MANIFEST: {id, the file's checksum, provisional or not}.    │
+│   On restart a provisional file with a valid checksum is mounted; a corrupt file is fetched      │
+│   again or restored from a peer. The log is truncated past a seal only once the segment is       │
+│   durable and listed. If no registered file appears, a provisional build may be registered       │
 │ • SNAPSHOT@X: begin_lsn ≤ X (sector) and end_lsn > X or absent (delete array, by slot)           │
 │ • Reads wait until applied_lsn ≥ X, up to their deadline and at most 5 s → then UNAVAILABLE      │
 │ • A replica with slow storage gives up leadership; the other voters keep the quorum              │
@@ -221,6 +221,9 @@ combining fixes made in earlier versions.
 │   arrays, delete arrays and entry points; a segment is mounted only after its pinned bytes       │
 │   are reserved. EVICTABLE: the sector cache, with a guaranteed minimum share. The memtable       │
 │   budget is per NODE and shared by all stores: when it is full, the largest memtable seals       │
+│ • REPLACEMENTS (seal, merge, vacuum, provisional → registered file) reuse the pinned bytes of    │
+│   what they replace and use a maintenance reserve while old and new overlap; they are never      │
+│   refused. Admission control applies only to new mounts (replica moves, splits, new stores)      │
 │ • SEALED SEGMENT (immutable, one file): Vamana graph; one 4 KB-aligned sector per node =         │
 │   {internal_id, f32 vector, neighbor ids, begin_lsn, Filtered-Vamana labels}; PQ codes, the      │
 │   slot → internal_id array (8 B per vector) and entry points in pinned RAM                       │
@@ -281,8 +284,9 @@ combining fixes made in earlier versions.
 │ • etcd-io/raft (pure state machine) runs unchanged under the simulator                           │
 │ • Faults: torn writes, bit flips, lost fsyncs, partitions, S3 504s and full outages, full disks, │
 │   clock jumps vs leases, leader changes and crashes mid-split/merge (incl. M0 → M1), crashes     │
-│   mid-seal and mid-segment-merge, builder crashes and failed segment transfers, chained          │
-│   splits, replica moves, PD loss and rebuild (also in the middle of a split)                     │
+│   mid-seal and mid-segment-merge, builder crashes and failed segment transfers, restarts with    │
+│   a provisional build and a truncated log, full pinned pools, chained splits, replica moves,     │
+│   PD loss and rebuild (also in the middle of a split)                                            │
 │ • Oracle: linearizable writes per group | SNAPSHOT reads across DB group and shards | split      │
 │   fencing | ≤2 schema versions | GC never drops a visible version | token monotonicity |         │
 │   split-chain closure | token expiry honoured | no write acked past a full disk | exact scores   │
@@ -412,6 +416,8 @@ Concurrency control per engine:
 | 48 | Identity of a segment | One content hash per segment id; the first valid registration wins | Any local build counts as the segment | A replica with a losing build downloads the registered file; deletes travel in logical form because slot numbers differ between builds. |
 | 49 | Off-heap memory | Strict pinned and evictable parts; a segment is mounted only after its pinned bytes are reserved | One shared evictable pool | A node can refuse a segment while its sector cache still has room. |
 | 50 | Read wait and write throttle | Throttle from 1 s of lag; reads wait up to their deadline, at most 5 s | A 2 s read wait with a 5 s throttle threshold | Writes to a lagging store slow down earlier. |
+| 51 | Memory for replacements | Reuse the pinned bytes of what is replaced, plus a maintenance reserve sized for one full segment | Admission control on every mount | About 288 MB of pinned memory per node is kept free; a node runs as many replacements at once as the reserve covers. |
+| 52 | Provisional builds across restarts | Local segment manifest with a checksum and a provisional flag per file | Reject any file whose hash differs from the registry | Startup handles three cases (registered, provisional, corrupt); a provisional file can stay in use for a while. |
 
 ## Invariants
 
@@ -499,6 +505,14 @@ The spec proves these; the simulator checks them.
     reserved.
 36. **Logical deletes.** Deletes cross replicas and shards as
     (`internal_id`, `begin_lsn`, `end_lsn`), never as slot numbers.
+37. **Replacements always fit.** A seal, merge, vacuum or file switch is
+    never refused for lack of pinned memory.
+38. **Durable before truncation.** A replica truncates its log past a
+    seal point only after that segment is durable on its disk and listed in
+    its manifest.
+39. **A registered file always follows.** For every sealed LSN range, some
+    replica registers a segment: the builder, or any replica holding a valid
+    provisional build.
 
 ## Defaults and SLO assumptions
 
@@ -521,6 +535,7 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | PQ code size | 32–64 B per vector; trained at the first seal |
 | Pinned RAM per sealed vector | 40–72 B (PQ code plus the slot → id entry) |
 | Sector cache minimum | 20% of the off-heap pool |
+| Maintenance reserve | pinned bytes of one full segment (about 288 MB); one replacement at a time per reserve |
 | Tiered merge | size ratio 4; inherited segments first |
 | Maximum segment size | 4M vectors (about 16 GB of sectors) = split threshold / 2.5 |
 | Sharing a segment by reference at a split | child on the same node and owning at least half of it; otherwise a range-filtered copy |
@@ -544,7 +559,7 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | **M1** Runtime abstraction | `sim.Runtime`, the linter, a simulator covering single-node crashes and full disks | All packages (inject the runtime) |
 | **M2** Durable ordered log | One log per database, archive with outage policy, backup and PITR, a resumable `Watch`, audit log | `vector/wal` framing, `changefeed` |
 | **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, record versions and "unchanged since X" checks in `Batch`, `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
-| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, pinned and evictable memory parts, slot → id arrays, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
+| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, pinned and evictable memory parts with a maintenance reserve, local segment manifest, slot → id arrays, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
 | **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with per-shard cursors, per-store backpressure and on-demand watermarks relayed to followers, split entries in the parent's log, build-once segment shipping with content hashes, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F5 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
 
