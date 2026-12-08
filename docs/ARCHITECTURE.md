@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.4)
+# CharmeGo target architecture (v7.5)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,18 +10,17 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.3
+## Changes from v7.4
 
-v7.4 fixes six gaps found in review of the DiskANN vector tier.
+v7.5 fixes five gaps found in a second review of the vector tier.
 
 | # | Change | Gap it closes |
 |---|---|---|
-| E1 | Deletes are tracked per **slot** in an off-heap array (`slot → end_lsn`), not per ID in a map | One segment can hold several versions of an ID; a map by ID could not tell them apart, and it lived on the Go heap |
-| E2 | Read cost model stated: about one sector read per search-list entry (≥ `top_k`) per segment; `top_k` capped at 100; 8 segments per query is a hard limit | "30–60 reads" only held for `top_k` 10 |
-| E3 | Shared segments after a split: out-of-range nodes still route, the search list is doubled, inherited segments are merged first, and a child on another node copies the files | The rules were implied, not stated |
-| E4 | `hnsw` engine: vectors and the serialized graph are part of the Raft snapshot; `durability = none` is an explicit single-node mode | A restarted replica could not recover an `hnsw` store once the log was truncated |
-| E5 | Per-segment side indexes (bitmaps, sorted columns) serve filters; Filtered-Vamana labels only for low-cardinality equality attributes present at seal | Labels cannot serve ranges or attributes added by online DDL |
-| E6 | Reads without a token pick their snapshot point by ReadIndex (leader lease reads optional) | "Leader or caught-up voter" did not say how a follower knows it is caught up |
+| G1 | Segment count throttles **writes**, never reads: slow down at 6 segments, hold to the merge rate at 8, stop at 12. A full memtable becomes immutable and stays searchable in RAM while its segment is built. Bulk ingest builds large segments directly | "A merge is forced before a 9th is searchable" either stalled the shard or hid committed vectors |
+| G2 | Shard merge needs the parents to hold ≤ 6 segments together. Delete arrays are per (shard, segment). STANDALONE inherited segments keep their parent's LSN space and are mapped by the fence | A merged child could start with 16 segments; children sharing a segment need separate deletes; a child's Raft index is not comparable with its parent's |
+| G3 | ID index per segment (sorted `(internal_id, slot)`); `Get`, updates, F1 and F2 resolve versions through it and apply the visibility rule | F1 read sectors "directly", but nothing mapped an ID to its slots or checked versions |
+| G4 | Side indexes are built at seal and at merge for every attribute in WRITE_ONLY or later; the registry records them; a segment without the needed index falls back to F2 and is never skipped | A segment sealed during a backfill could miss its side index and be skipped silently |
+| G5 | F2 slices are projected once per segment into a dense slot bitset (pooled); F2 has a byte budget per query | Checking a Roaring bitmap on every hop was slow; shipping had no limit |
 
 ## Blueprint
 
@@ -53,11 +52,14 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
 │  └── STANDALONE : vectors + unindexed metadata; Path A bulk ingest; ordered per shard raft_index │
 │ VECTOR ENGINES: `diskann` (durable, default) | `hnsw` (in RAM; recovered from Raft snapshots)    │
 │ FILTER PLANNER (hybrid):                                                                         │
-│  F1 ≤512 IDs      → read those IDs' sectors directly → exact f32 distances                       │
-│  F2 513..1M IDs   → Roaring64 sliced by vbucket range → bitmap checked during beam search        │
+│  F1 ≤512 IDs      → resolve each ID's versions (memtable + per-segment ID index), keep the       │
+│                     one visible at X, read its sector → exact f32 distances                      │
+│  F2 513..1M IDs   → Roaring64 sliced by vbucket range → projected once per segment into a        │
+│                     dense slot bitset (pooled), checked during beam search; ≤ 4 MB per query     │
 │  F3 declared attrs→ per-segment side indexes (bitmaps for equality, sorted columns for           │
 │                     ranges) checked during beam search; Filtered-Vamana labels only for          │
-│                     low-cardinality equality attributes that existed when the segment sealed     │
+│                     low-cardinality equality attributes that existed when the segment sealed;    │
+│                     a segment without the needed index falls back to F2, never skipped           │
 │  F4 >1M/unbounded → beam search + post-filter with adaptive oversampling → may set degraded      │
 │ READ ROUTING: no token → snapshot point X chosen by ReadIndex (leader lease read = optional      │
 │               fast path); then any replica with applied_lsn ≥ X may serve; deadline 30 s         │
@@ -74,8 +76,9 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
 │ • VBucket map: 65,536 fixed vbuckets → contiguous ranges per shard; versioned by map epoch       │
 │ • Split/merge records: {parents[], children[], vbucket ranges, fence_lsn F, split_epoch,         │
 │   child_start_index per child, shared segment ids, created_at}; chained; kept ≥ token TTL        │
-│ • Segment registry: sealed segment id → {store, vbucket range, codebook_ver, LSN range,          │
-│   inherited flag, refs}; refs = shards + snapshots + backups; deleted only at refs = 0           │
+│ • Segment registry: sealed segment id → {store, vbucket range, codebook_ver, LSN range and       │
+│   LSN space (origin group + fence), side indexes present, inherited flag, refs}; refs =          │
+│   shards + snapshots + backups; deleted only at refs = 0                                         │
 │ • PQ codebook per store: trained at the first seal; retrained on drift; versions distributed     │
 │ • Schema lease (10 s) + online DDL: DELETE_ONLY→WRITE_ONLY→BACKFILL→VALIDATE→PUBLIC;             │
 │   advances to N+1 only after every DB group and shard acks N  (≤2 live schema versions)          │
@@ -116,6 +119,8 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
    2. Children take references to the parent's sealed segments (filtered by their vbucket range);
       only the parent's memtable contents are copied, from a snapshot at L0. A child placed on
       another node copies the segment files first; on the same node the file is shared.
+      Delete arrays are per (shard, segment): each child starts from the parent's and then
+      records its own deletes.
    3. Catch up: archive [L0..sealed] + live log (DB group log, outbox, or parent's Raft log) → L1
    4. Fence: parent split_epoch++; outbox re-routes exactly at fence LSN F; parent rejects > F
    5. Children apply (L1..F]; PD publishes new map + split record with child_start_index per child
@@ -123,8 +128,11 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
       Later merges inside each child rewrite shared segments into child-owned ones.
       Until then, out-of-range nodes of an inherited segment still route the search but are
       never returned; its search list is doubled; inherited segments go first in the merge queue.
+      STANDALONE: an inherited segment keeps its parent's LSN space; the child treats every
+      version at or before F as visible from child_start_index. HYBRID has one DB_LSN space.
   MERGE PROTOCOL: same steps with two parents and one child (the child references both parents'
-  segments; no rebuild)
+  segments; no rebuild). Precondition: the parents hold ≤ 6 segments together; otherwise they
+  compact first.
 ====================================================================================================
 [ TIER 4: STORAGE ENGINE (PER NODE) ]
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
@@ -133,20 +141,29 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
 │ • MVCC graph: skip-list (hot edges) + immutable CSR slabs; PAX column segments on learners only  │
 │ VECTOR TIER (`diskann` engine, per shard)                                                        │
 │ • <4k vectors: exact f32 flat scan                                                               │
-│ • MEMTABLE: HNSW over exact f32 in RAM (+ bitmap index for declared attributes); sealed at the   │
-│   memtable budget (default 1M vectors or 1 GiB)                                                  │
+│ • MEMTABLE: HNSW over exact f32 in RAM (+ id → versions map and a bitmap index for declared      │
+│   attributes). At the budget (default 1M vectors or 1 GiB) it becomes IMMUTABLE and stays        │
+│   searchable in RAM while its segment is built (queue of ≤ 2); apply never waits for a seal      │
 │ • SEALED SEGMENT (immutable, one file): Vamana graph; one 4 KB-aligned sector per node =         │
 │   {f32 vector, neighbor ids, begin_lsn, Filtered-Vamana labels}; PQ codes + entry points in RAM  │
-│ • DELETE ARRAY per segment, off-heap: slot → end_lsn. Keyed by slot, so several versions of      │
-│   one id inside a segment stay distinct (updates = delete + insert into the memtable)            │
+│ • ID INDEX per segment (immutable file): sorted (internal_id, slot); used by Get, updates,       │
+│   F1 and F2                                                                                      │
+│ • DELETE ARRAY per (shard, segment), off-heap: slot → end_lsn. Keyed by slot, so several         │
+│   versions of one id stay distinct; per shard, so children sharing a segment delete separately   │
 │ • SIDE INDEXES per segment (immutable files beside it): bitmaps and sorted columns per           │
-│   attribute; built at seal, or by backfill when online DDL adds an attribute                     │
+│   attribute; built at seal and at merge for every attribute in WRITE_ONLY or later, and by       │
+│   backfill for older segments; VALIDATE checks every segment in the registry                     │
 │ • SEARCH: memtable HNSW ∪ beam search per segment (PQ distances choose the path, sectors read    │
 │   via O_DIRECT, full vectors give exact distances) → exact f32 top-k. Cost ≈ one sector read     │
 │   per search-list entry (list ≥ top_k) per segment; exact distances come from those same reads   │
 │ • TIERED MERGE (FreshDiskANN StreamingMerge): merge segments of similar size (ratio 4), drop     │
 │   versions below the GC horizon, patch the graph instead of rebuilding; inherited segments       │
-│   first; hard limit of 8 segments per query (a merge is forced before a 9th is searchable)       │
+│   first; merges get more I/O as the segment count grows                                          │
+│ • BACKPRESSURE ON WRITES, NEVER ON READS: every applied version is searchable (memtable,         │
+│   immutable memtable or segment). Writes slow down at 6 segments, are held to the merge rate     │
+│   at 8, and stop at 12                                                                           │
+│ • BULK INGEST (Path A): large batches are built straight into one large segment, not through     │
+│   memtables                                                                                      │
 │ • PQ codebook per store (32–64 B per vector), used for navigation only; new codebook versions    │
 │   apply to newly sealed or merged segments; drift monitor → retrain                              │
 │ • `hnsw` engine: memtable only, no segments; vectors + serialized graph are part of the Raft     │
@@ -184,6 +201,8 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
 │   fencing | ≤2 schema versions | GC never drops a visible version | token monotonicity |         │
 │   split-chain closure | token expiry honoured | no write acked past a full disk | exact scores   │
 │   | no segment deleted while referenced | snapshot point never behind an acknowledged write      │
+│   | every applied version searchable under ingest bursts | no segment skipped by a filter        │
+│   while DDL backfill races seals and merges                                                      │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ====================================================================================================
 [ CROSS-CUTTING: OBSERVABILITY ]
@@ -212,7 +231,7 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
 | 2 | Hot last shard | `internal_id = vbucket ‖ seq`, routed by hash | Monotonic IDs with range splits | IDs are not globally ordered. |
 | 3 | Shard routing for both store modes | One vbucket scheme for hybrid and standalone | Separate schemes per mode | At most 65,536 shards. |
 | 4 | When vectors leave the DB group | M0 as virtual shard 0; extraction uses the standard split | A separate migration path | Vector visibility goes through the outbox after the fence, so write-to-visible latency rises. |
-| 5 | Vector tier | HNSW memtable + sealed DiskANN segments on NVMe | Compressed in-memory HNSW segments (v7.2) | A segment search reads about one 4 KB sector per search-list entry (list ≥ `top_k`; 30–60 reads ≈ 1–3 ms at `top_k` 10), so `top_k` is capped at 100 and segments per query at 8. NVMe is required; two index types to maintain. |
+| 5 | Vector tier | HNSW memtable + sealed DiskANN segments on NVMe | Compressed in-memory HNSW segments (v7.2) | A segment search reads about one 4 KB sector per search-list entry (list ≥ `top_k`; 30–60 reads ≈ 1–3 ms at `top_k` 10), so `top_k` is capped at 100 and writes are throttled as a shard approaches 8 segments. NVMe is required; two index types to maintain. |
 | 6 | Scoring | Exact f32 from the sector read during the search; PQ only for navigation | ADC scores merged across shards (v7.2) | None at merge time; recall depends on PQ quality and beam width. |
 | 7 | Splits and merges | Share sealed segments by reference, filtered by range | Rebuild child indexes | Out-of-range nodes still route searches but are never returned, so an inherited segment needs a doubled search list and keeps PQ codes for vectors it cannot return, until a prioritized merge rewrites it. Children on other nodes copy the files. Segments need reference counting. |
 | 8 | Codebook changes | New versions apply to new and merged segments only | Re-encode every segment | Segments with older codebooks navigate slightly worse until merged. |
@@ -231,7 +250,11 @@ v7.4 fixes six gaps found in review of the DiskANN vector tier.
 | 21 | Cross-database work | Not supported | Cross-database transactions | Applications that need it must coordinate themselves. |
 | 22 | Snapshot point of a read without a token | ReadIndex; leader lease read as an optional fast path | Any caught-up voter, or leader only | One round trip to the leader per such read on followers; lease reads depend on bounded clock drift. |
 | 23 | `hnsw` engine durability | Part of the Raft snapshot; `durability = none` only on a single node | Rebuild from the log, or always empty after restart | Snapshots of `hnsw` stores are as large as their vectors plus graph. |
-| 24 | Filters on sealed segments | Immutable side indexes per segment; labels only for low-cardinality equality attributes | Labels for every attribute, or shipping ID bitmaps from the DB group | Extra files per segment and a backfill when an attribute is added. |
+| 24 | Filters on sealed segments | Immutable side indexes per segment; labels only for low-cardinality equality attributes; fall back to F2 when an index is missing | Labels for every attribute, or always shipping ID bitmaps from the DB group | Extra files per segment and a backfill when an attribute is added; slower queries on segments still waiting for it. |
+| 25 | Too many segments | Throttle writes (6 / 8 / 12); reads always see every applied version | A hard limit on searchable segments | Ingestion slows to the merge rate under sustained load; queries get slower before writes stop. |
+| 26 | Deletes on shared segments | Delete array per (shard, segment) | One delete array inside the segment | One array per referencing shard, copied at split. |
+| 27 | Finding a vector by ID | Immutable sorted ID index per segment | A global ID → location map | A lookup probes the memtable and each segment (a binary search per segment). |
+| 28 | LSN spaces in STANDALONE stores | Inherited segments keep the parent's space, mapped by the fence | Rewriting LSNs at split | Reads older than the split point cannot be served by a child; tokens already translate to `child_start_index`. |
 
 ## Invariants
 
@@ -273,6 +296,16 @@ The spec proves these; the simulator checks them.
     a token is at or after every write acknowledged before the read began.
 16. **Recoverable stores.** Every store except `durability = none` can be
     rebuilt from the latest Raft snapshot plus the log after it.
+17. **Nothing withheld.** Every applied version is searchable, in a
+    memtable, an immutable memtable or a segment; the segment count limits
+    writes only.
+18. **Filter completeness.** A filtered search never skips a segment
+    because an index is missing; it falls back to a slower exact path.
+19. **One LSN space per comparison.** Versions are compared with a read
+    point only inside one LSN space; an inherited STANDALONE segment is
+    mapped through its fence.
+20. **Separate deletes.** A delete recorded by one shard never hides a
+    vector from another shard that shares the segment.
 
 ## Defaults and SLO assumptions
 
@@ -291,7 +324,12 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | Exact flat scan | below 4k vectors |
 | Memtable seal | 1M vectors or 1 GiB |
 | PQ code size | 32–64 B per vector; trained at the first seal |
-| Tiered merge | size ratio 4; hard limit of 8 segments per query; inherited segments first |
+| Tiered merge | size ratio 4; inherited segments first |
+| Write backpressure by segments per shard | slow at 6, merge rate at 8, stop at 12 |
+| Immutable memtables waiting for a seal | at most 2 per shard |
+| Sustained ingest per shard | 5k vectors/s (bounded by segment builds; bursts go to the memtable queue) |
+| Shard merge precondition | parents hold ≤ 6 segments together |
+| F2 budget | 4 MB of ID bitmaps per query; beyond that F4 |
 | `top_k` cap | 100 per query |
 | Beam search | beam width 4, search list max(100, 2 × `top_k`), doubled on inherited segments (tuned by the recall canary) |
 | p99 point read (leader, same region) | 5 ms |
@@ -307,8 +345,8 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | **M1** Runtime abstraction | `sim.Runtime`, the linter, a simulator covering single-node crashes and full disks | All packages (inject the runtime) |
 | **M2** Durable ordered log | One log per database, archive with outage policy, backup and PITR, a resumable `Watch`, audit log | `vector/wal` framing, `changefeed` |
 | **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
-| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, PQ codes in RAM, off-heap delete arrays by slot, per-segment side indexes, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
-| **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with backpressure, split and merge with shared segments and chained tokens, segment registry, filter paths F1–F4 | `sssp` and `olap` stay on learners |
+| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, write backpressure, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index and side indexes, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
+| **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with backpressure, split and merge with shared segments, per-shard delete arrays, LSN-space mapping and chained tokens, segment registry, filter paths F1–F4 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
 
 ## Open questions
