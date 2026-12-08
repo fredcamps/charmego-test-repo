@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.9)
+# CharmeGo target architecture (v7.10)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,18 +10,18 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.8
+## Changes from v7.9
 
-v7.9 folds in six points from a fifth review.
+v7.10 folds in five points from a sixth review. Three of them came from
+combining fixes made in earlier versions.
 
 | # | Change | Gap it closes |
 |---|---|---|
-| L1 | The shard leader relays the AdvanceLSN watermark to its followers as (W, log index); a follower uses W once it has applied up to that index | Only the leader received the watermark, so follower reads would wait and fail |
-| L2 | Filtered search checks the filter in RAM before reading a candidate's sector and reads sectors only for the best 2 × `top_k` that pass. New path F5: for filters matching less than about 1%, PQ distances are computed in RAM for all matching slots, with no graph search. Oversampling is capped | Post-filtering with a growing search list read thousands of sectors per segment |
-| L3 | Vacuum: a segment whose deleted slots pass 25% is rewritten on its own | A full-size segment never met the size-ratio merge rule again, so its deleted slots stayed forever |
-| L4 | The outbox has one cursor and one send queue per shard | One sequential sender let a slow shard delay other shards and stores of the database |
-| L5 | The split intent and the fence are entries in the parent's Raft log; the fence entry is the commit point of a split | A PD lost between the fence and the map update left a vbucket range without a clear owner |
-| L6 | Memtable vectors, adjacency lists and PQ codes live in the off-heap slab pool; the memtable budget is per node | Dozens of databases on one node, each with up to 1 GiB of memtable on the Go heap |
+| N1 | Writes to a store are slowed from 1 s of outbox lag. A read waits for `applied_lsn ≥ X` up to its own deadline, at most 5 s. The throttle threshold is always below the read wait | Reads failed after 2 s while writes were not throttled until 5 s of lag |
+| N2 | The AdvanceLSN watermark is repeated until acknowledged, and a new shard leader or a waiting read can request it | On an idle database, a watermark lost with a shard leader was never sent again |
+| N3 | Each segment keeps a slot → `internal_id` array in pinned RAM | The lazy F2 check needed the sector to learn the ID, which defeats checking the filter before reading |
+| N4 | The registry holds one content hash per segment id; the first valid registration wins. A local fallback build is provisional. Deletes cross replicas and shards as (`internal_id`, `begin_lsn`, `end_lsn`) | Two local builds of one segment had different checksums and different slot numbers under one id |
+| N5 | The off-heap pool has a pinned part and an evictable part. A segment is mounted only after its pinned bytes are reserved; pinned bytes per node are the placement measure | Sector traffic on one store could evict another store's PQ codes |
 
 ## Blueprint
 
@@ -61,8 +61,8 @@ v7.9 folds in six points from a fifth review.
 │                     one visible at X, read its sector → exact f32 distances                      │
 │  F2 513..1M IDs   → Roaring64 sliced by vbucket range (≤ 4 MB per query); per segment the        │
 │                     planner picks the cheaper check: small sets are projected into a slot        │
-│                     bitset (merge join with the ID index), large sets are tested lazily on       │
-│                     each visited sector                                                          │
+│                     bitset (merge join with the ID index), large sets are tested lazily in       │
+│                     RAM through the slot → id array, before any sector is read                   │
 │  F3 declared attrs→ per-segment side indexes (bitmaps for equality, sorted columns for           │
 │                     ranges) checked during beam search; Filtered-Vamana labels only for          │
 │                     low-cardinality equality attributes that existed when the segment sealed;    │
@@ -91,14 +91,16 @@ v7.9 folds in six points from a fifth review.
 │   The intent and the fence are also entries in the parent's own Raft log; the fence entry        │
 │   is the commit point: a rebuilt PD aborts a split that has not fenced and completes one         │
 │   that has                                                                                       │
-│ • Segment registry: sealed segment id → {store, vbucket range, codebook_ver, LSN range and       │
-│   LSN space (origin group + fence), side indexes present, inherited flag, refs}; refs =          │
-│   shards + snapshots + backups; deleted only at refs = 0                                         │
+│ • Segment registry: sealed segment id → {content hash (the first valid registration wins),       │
+│   store, vbucket range, codebook_ver, LSN range and LSN space (origin group + fence), side       │
+│   indexes present, inherited flag, refs}; refs = shards + snapshots + backups; a segment         │
+│   is deleted only at refs = 0                                                                    │
 │ • Registry rules: from BACKFILL on, a segment without the attribute's index cannot be            │
 │   registered; VALIDATE passes when no live entry lacks it, checked in the PD transaction         │
 │   that advances the schema state                                                                 │
 │ • Segment builds: the PD picks one builder per shard, a learner or the least-loaded voter,       │
 │   not the leader                                                                                 │
+│ • Placement measure: pinned off-heap bytes per node; a node without room refuses a mount         │
 │ • PQ codebook per store: trained at the first seal; retrained on drift; versions distributed     │
 │ • Schema lease (10 s) + online DDL: DELETE_ONLY→WRITE_ONLY→BACKFILL→VALIDATE→PUBLIC;             │
 │   advances to N+1 only after every DB group and shard acks N  (≤2 live schema versions)          │
@@ -146,13 +148,13 @@ v7.9 folds in six points from a fifth review.
 │ • Streams changes to vectors and filterable attributes with LSN ≤ CommitIndex to 3b. Each        │
 │   shard has its own cursor over the log and its own send queue: frames are ordered per           │
 │   shard, and a slow shard never delays another shard or store                                    │
-│ • AdvanceLSN watermark: sent only when DB_LSN moved without frames for a shard, at most 20       │
-│   per second, coalesced per node pair on the batched transport; held in memory, never            │
-│   written to the shard's log                                                                     │
-│ • If any shard of a store lags > max_outbox_lag (5 s), only transactions that feed that          │
-│   store's shards are throttled; other graph and metadata writes continue; BOUNDED reads          │
-│   keep working. SNAPSHOT vector searches on that store can fail after the 2 s wait until         │
-│   the shard catches up                                                                           │
+│ • AdvanceLSN watermark: sent when DB_LSN moved without frames for a shard, at most 20 per        │
+│   second, coalesced per node pair, repeated until the shard leader acknowledges it. A new        │
+│   shard leader and any waiting read can also request it. Held in memory, never written to        │
+│   the shard's log                                                                                │
+│ • From 1 s of lag on a shard, transactions that feed that store's shards are slowed down,        │
+│   more as the lag grows; other graph and metadata writes continue; BOUNDED reads keep            │
+│   working. The throttle starts below the read wait (5 s), so writes slow before reads fail       │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
                     │ outbox: committed changes only, ordered by DB_LSN (HYBRID stores, M≥1)
                     ▼
@@ -166,10 +168,11 @@ v7.9 folds in six points from a fifth review.
 │   tokens = raft_index; a batch spanning shards is atomic per shard only                          │
 │ • Vector tier (see Tier 4): HNSW memtable + sealed DiskANN segments (own or shared)              │
 │ • SEAL is a command in the shard's log (memtable up to LSN L becomes segment S). One builder     │
-│   builds S and ships it with a checksum; replicas keep the immutable memtable until S            │
-│   arrives and build locally if it does not. Raft snapshots reference segments by id              │
+│   builds S, registers its content hash and ships it; replicas keep the immutable memtable        │
+│   until S arrives. A local fallback build is provisional: used only by its replica, never        │
+│   shipped, and replaced by the registered file. Raft snapshots reference segments by id          │
 │ • SNAPSHOT@X: begin_lsn ≤ X (sector) and end_lsn > X or absent (delete array, by slot)           │
-│ • Reads wait until applied_lsn ≥ X, at most 2 s → then UNAVAILABLE (never hang)                  │
+│ • Reads wait until applied_lsn ≥ X, up to their deadline and at most 5 s → then UNAVAILABLE      │
 │ • A replica with slow storage gives up leadership; the other voters keep the quorum              │
 │ • The shard leader relays the AdvanceLSN watermark to its followers as (W, log index); a         │
 │   follower uses W once it has applied up to that index                                           │
@@ -186,7 +189,8 @@ v7.9 folds in six points from a fifth review.
       segment, the source writes a range-filtered segment and ships only that. The first
       extraction (M0 → M1) places the new shards on the DB group's nodes, so files are shared.
       Delete arrays are per (shard, segment): each child starts from the parent's and then
-      records its own deletes.
+      records its own deletes. Deletes travel between replicas and shards as (internal_id,
+      begin_lsn, end_lsn), never as slot arrays: slot numbers differ between builds.
    3. Catch up: archive [L0..sealed] + live log (DB group log, outbox, or parent's Raft log) → L1
    4. Fence: parent split_epoch++; outbox re-routes exactly at fence LSN F; parent rejects > F.
       The fence is an entry in the parent's log and is the commit point of the split.
@@ -213,12 +217,13 @@ v7.9 folds in six points from a fifth review.
 │ • MEMTABLE: HNSW over exact f32 in RAM (+ id → versions map and a bitmap index for declared      │
 │   attributes). At the budget (default 1M vectors or 1 GiB) it becomes IMMUTABLE and stays        │
 │   searchable in RAM while its segment is built or fetched (queue of ≤ 2); apply never waits      │
-│ • MEMORY: memtable vectors, adjacency lists and PQ codes live in the off-heap slab pool. The     │
-│   memtable budget is per NODE and shared by all stores: when it is full, the largest             │
-│   memtable seals first                                                                           │
+│ • MEMORY: the off-heap pool has two strict parts. PINNED: memtables, PQ codes, slot → id         │
+│   arrays, delete arrays and entry points; a segment is mounted only after its pinned bytes       │
+│   are reserved. EVICTABLE: the sector cache, with a guaranteed minimum share. The memtable       │
+│   budget is per NODE and shared by all stores: when it is full, the largest memtable seals       │
 │ • SEALED SEGMENT (immutable, one file): Vamana graph; one 4 KB-aligned sector per node =         │
-│   {internal_id, f32 vector, neighbor ids, begin_lsn, Filtered-Vamana labels}; PQ codes and       │
-│   entry points in RAM                                                                            │
+│   {internal_id, f32 vector, neighbor ids, begin_lsn, Filtered-Vamana labels}; PQ codes, the      │
+│   slot → internal_id array (8 B per vector) and entry points in pinned RAM                       │
 │ • ID INDEX per segment (immutable file): sorted (internal_id, slot); used by Get, updates,       │
 │   F1 and F2                                                                                      │
 │ • METADATA COLUMNS per segment (immutable file): each slot's record metadata; returned in        │
@@ -252,11 +257,11 @@ v7.9 folds in six points from a fifth review.
 │ • SIMD: goat-generated AVX2/NEON + pure-Go fallback (PQ table lookups, f32 L2/IP/cosine);        │
 │   integer kernels bit-exact, f32 within ε                                                        │
 │ BUFFER MANAGER (its own component)                                                               │
-│ • O_DIRECT 4 KB sector reads into an off-heap slab pool (Clock-Pro, hard byte cap); hot          │
-│   sectors near entry points stay cached                                                          │
+│ • O_DIRECT 4 KB sector reads into the evictable part of the off-heap pool (Clock-Pro, hard       │
+│   byte cap); hot sectors near entry points stay cached                                           │
 │ • WAL: O_DIRECT + fdatasync | archive uploads with fadvise(DONTNEED)                             │
 │ • Memory = GOMEMLIMIT (heap) + slab cap + kernel headroom; default 25/55/20, checked against the │
-│   cgroup at start-up. Vector RAM ≈ memtable + PQ codes + delete maps                             │
+│   cgroup at start-up. Pinned vector RAM ≈ memtables + 40–72 B per sealed vector + deletes        │
 │ ARCHIVE (S3-compatible, SeaweedFS by default; OPTIONAL in single-node)                           │
 │ • Sealed log segments (wal-db{id}-lsn{l}) + DB snapshots + sealed .dann segments + PD snapshots  │
 │   + audit log; SeaweedFS is never on the query path                                              │
@@ -376,7 +381,7 @@ Concurrency control per engine:
 | 17 | Ordering counter | `DB_LSN` = DB group's Raft index; separate split epoch | A separate LSN counter | Raft log compaction must keep index numbering stable (it does in etcd-io/raft). |
 | 18 | STANDALONE consistency | No cross-shard SNAPSHOT | A global timestamp for standalone stores | Multi-shard standalone reads are not a consistent cut; the response says so. |
 | 19 | Archive outage | Default `block` writes at 95% disk | Silently truncate | Writes stop during a long outage unless the operator picks `shrink_pitr`. |
-| 20 | Lagging shards | Past `max_outbox_lag`, throttle only transactions that feed the lagging store's shards | Unbounded lag, or throttling every write | Vector and filter-attribute writes to that store drop to what the slowest shard can index; `SNAPSHOT` vector searches on it can fail until it catches up. |
+| 20 | Lagging shards | From 1 s of lag, slow down only transactions that feed the lagging store's shards | Unbounded lag, or throttling every write | Vector and filter-attribute writes to that store drop to what the slowest shard can index; `SNAPSHOT` vector searches on it fail only if the lag passes the read wait. |
 | 21 | Cross-database work | Not supported | Cross-database transactions | Applications that need it must coordinate themselves. |
 | 22 | Snapshot point of a read without a token | ReadIndex; leader lease read as an optional fast path | Any caught-up voter, or leader only | One round trip to the leader per such read on followers; lease reads depend on bounded clock drift. |
 | 23 | `hnsw` engine durability | Part of the Raft snapshot; `durability = none` only on a single node | Rebuild from the log, or always empty after restart | Snapshots of `hnsw` stores are as large as their vectors plus graph. |
@@ -388,14 +393,14 @@ Concurrency control per engine:
 | 29 | Maximum segment size | 4M vectors (split threshold / 2.5), for bulk builds and merges | Unbounded segments, or a 2M cap | A full shard keeps up to 3 full-size segments that never merge together. Each child of a split rewrites only its half (≤ 2M vectors). |
 | 30 | Filters in STANDALONE stores | F3, F4 and F5, evaluated on the shard | No filters, or indexes on a DB group | Filters by ID set (F1, F2) need a HYBRID store. |
 | 31 | When an attribute becomes filterable | Only in the PUBLIC schema state | As soon as some segments have its index | A new filter attribute is unusable until its backfill has been validated on every segment. |
-| 32 | Consistency of the vector index | Derived index with ACID visibility: reads wait for `applied_lsn ≥ X` | A BASE vector index (eventual consistency for every read) | `SNAPSHOT` and `AT_LEAST` reads can wait up to 2 s when a shard lags; `BOUNDED` gives the BASE behaviour on request. |
+| 32 | Consistency of the vector index | Derived index with ACID visibility: reads wait for `applied_lsn ≥ X` | A BASE vector index (eventual consistency for every read) | `SNAPSHOT` and `AT_LEAST` reads can wait up to 5 s when a shard lags; `BOUNDED` gives the BASE behaviour on request. |
 | 33 | Concurrency control in the DB group | MVCC reads, OCC validation at commit, conflict unit = one field or one edge | Two-phase locking, or node-level conflicts | Read-write transactions can abort under contention on the same field or edge and must be retried. |
 | 34 | STANDALONE batches across shards | Atomic per shard only; compare-and-set checks confined to one shard | Two-phase commit across shards | A multi-shard batch can succeed on some shards and fail on others; stores that need atomicity use HYBRID mode. |
 | 35 | Transaction scope | One request (single write or `Batch`); read-modify-write by "unchanged since X" checks | Interactive multi-request transactions, stored procedures | Read-modify-write takes two requests and a retry on `ABORTED`. |
-| 36 | Sealed segment builds | Built once by a PD-chosen builder and shipped; local build as fallback | Built by every replica | Network transfer (about 16 GB per full segment per replica); a replica holds its immutable memtable until the file arrives. |
+| 36 | Sealed segment builds | Built once by a PD-chosen builder and shipped; a local fallback build is provisional until the registered file arrives | Built by every replica | Network transfer (about 16 GB per full segment per replica); a replica holds its immutable memtable until the file arrives. |
 | 37 | Inherited segments across nodes | The source writes a range-filtered segment for the child | Ship the whole file | CPU and I/O on the source at split time. |
-| 38 | F2 check | Chosen per segment by cost: project small sets, test large sets lazily | Always project, or always test lazily | The planner needs a cost estimate; `internal_id` adds 8 B to each sector. |
-| 39 | AdvanceLSN watermark | In memory, sent when needed, coalesced per node pair | A replicated heartbeat every 50 ms per shard | After a shard leader change, reads may wait for the next watermark. |
+| 38 | F2 check | Chosen per segment by cost: project small sets, test large sets lazily | Always project, or always test lazily | The planner needs a cost estimate; the slot → id array costs 8 B of pinned RAM per vector. |
+| 39 | AdvanceLSN watermark | In memory, sent when needed, coalesced per node pair | A replicated heartbeat every 50 ms per shard | A new shard leader, or a waiting read, requests the watermark once. |
 | 40 | Session tokens | SDK and web app attach `AT_LEAST` by default | Explicit tokens only | Clients keep a small token map per session; `BOUNDED` must be requested. |
 | 41 | Schema validation | The PD refuses non-compliant segments from BACKFILL on and validates in the state-change transaction | Validate a snapshot of segment ids | A seal or merge can be rejected and retried during a schema change. |
 | 42 | I/O of filtered search | Check the filter in RAM first; exact reads for the best 2 × `top_k` that pass; PQ scan without the graph below about 1% selectivity | Grow the search list until enough results pass | Candidates are ranked by PQ distance before the exact reads, so recall depends on the 2× margin; the planner needs a selectivity estimate. |
@@ -404,6 +409,9 @@ Concurrency control per engine:
 | 45 | Commit point of a split | The fence entry in the parent's Raft log | State held only by the PD | A rebuilt PD must collect every group's report before it serves the map. |
 | 46 | Memtable memory | Off-heap, with a budget per node; the largest memtable seals first | Up to 1 GiB per store on the Go heap | On a busy node a store can seal early and produce smaller segments. |
 | 47 | Watermark on followers | The shard leader relays (W, log index) | Followers wait for real frames | A follower read can wait one heartbeat. |
+| 48 | Identity of a segment | One content hash per segment id; the first valid registration wins | Any local build counts as the segment | A replica with a losing build downloads the registered file; deletes travel in logical form because slot numbers differ between builds. |
+| 49 | Off-heap memory | Strict pinned and evictable parts; a segment is mounted only after its pinned bytes are reserved | One shared evictable pool | A node can refuse a segment while its sector cache still has room. |
+| 50 | Read wait and write throttle | Throttle from 1 s of lag; reads wait up to their deadline, at most 5 s | A 2 s read wait with a 5 s throttle threshold | Writes to a lagging store slow down earlier. |
 
 ## Invariants
 
@@ -468,12 +476,14 @@ The spec proves these; the simulator checks them.
     never spans shards.
 26. **Same visible set.** All replicas of a vector shard agree on the
     set of (id, `begin_lsn`, `end_lsn`), even if their index graphs differ.
-27. **Canonical segments.** Replicas serve a segment id from files with
-    the same checksum, or from a local build that covers the same LSN range.
+27. **Canonical segments.** The registry holds one content hash per
+    segment id. Only that file is shipped, archived or shared; a provisional
+    local build is used by the replica that built it and by nothing else.
 28. **Read-set validation.** A `Batch` with "unchanged since X" checks
     commits only if none of the listed records changed after X.
 29. **Watermark safety.** A shard's AdvanceLSN watermark W is set only
-    when no outbox frame with LSN ≤ W is missing; losing W only delays reads.
+    when no outbox frame with LSN ≤ W is missing; a lost W can always be
+    requested again.
 30. **Indexed segments.** Once an attribute is in BACKFILL or later, no
     segment without its index enters the registry.
 31. **Split commit point.** A split whose fence entry is in the parent's
@@ -482,6 +492,13 @@ The spec proves these; the simulator checks them.
     order; nothing depends on the order between shards.
 33. **Follower watermark.** A follower uses a watermark only after it has
     applied the log index the watermark was issued at.
+34. **Throttle before failure.** The lag at which writes to a store are
+    slowed is below the longest time a read waits.
+35. **Pinned memory.** Nothing in the pinned part of the off-heap pool is
+    evicted, and a segment is mounted only after its pinned bytes are
+    reserved.
+36. **Logical deletes.** Deletes cross replicas and shards as
+    (`internal_id`, `begin_lsn`, `end_lsn`), never as slot numbers.
 
 ## Defaults and SLO assumptions
 
@@ -492,9 +509,9 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | Token TTL | 1 h |
 | Schema lease | 10 s |
 | `AdvanceLSN` watermark | sent when needed, at most 20 per second per shard, coalesced per node pair |
-| Wait for `applied_lsn ≥ X` | 2 s, then `UNAVAILABLE` |
+| Wait for `applied_lsn ≥ X` | the request's deadline, at most 5 s, then `UNAVAILABLE` |
 | SNAPSHOT read deadline on leaders, voters and shards | 30 s (longer reads go to learners) |
-| `max_outbox_lag` | 5 s |
+| Outbox lag throttle | starts at 1 s of lag and tightens; always below the read wait |
 | Disk watermarks | 70% alert, 85% throttle, 95% policy |
 | Split / merge thresholds | split at 10M vectors per shard, merge below 1M |
 | Exact flat scan | below 4k vectors |
@@ -502,6 +519,8 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | Vacuum trigger | 25% of a segment's slots deleted |
 | Filtered search | exact reads for the best 2 × `top_k` passing candidates; F5 below about 1% selectivity; oversampling capped at 10× |
 | PQ code size | 32–64 B per vector; trained at the first seal |
+| Pinned RAM per sealed vector | 40–72 B (PQ code plus the slot → id entry) |
+| Sector cache minimum | 20% of the off-heap pool |
 | Tiered merge | size ratio 4; inherited segments first |
 | Maximum segment size | 4M vectors (about 16 GB of sectors) = split threshold / 2.5 |
 | Sharing a segment by reference at a split | child on the same node and owning at least half of it; otherwise a range-filtered copy |
@@ -525,8 +544,8 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | **M1** Runtime abstraction | `sim.Runtime`, the linter, a simulator covering single-node crashes and full disks | All packages (inject the runtime) |
 | **M2** Durable ordered log | One log per database, archive with outage policy, backup and PITR, a resumable `Watch`, audit log | `vector/wal` framing, `changefeed` |
 | **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, record versions and "unchanged since X" checks in `Batch`, `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
-| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
-| **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with per-shard cursors, per-store backpressure and on-demand watermarks relayed to followers, split entries in the parent's log, build-once segment shipping, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F5 | `sssp` and `olap` stay on learners |
+| **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, pinned and evictable memory parts, slot → id arrays, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
+| **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with per-shard cursors, per-store backpressure and on-demand watermarks relayed to followers, split entries in the parent's log, build-once segment shipping with content hashes, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F5 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
 
 ## Open questions
