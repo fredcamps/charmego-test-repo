@@ -36,6 +36,7 @@ Dependencies, as imported:
 
 | Package | Imports (internal) |
 |---|---|
+| `webui` (`web-ui/backend`) | `server/gen/charmego/v1` (gRPC client only) |
 | `server` | `catalog`, `changefeed`, `config`, `fsutil`, `graph`, `olap`, `store`, `vector/distance` |
 | `catalog` | `changefeed`, `config`, `fsutil`, `store`, `vector/distance` |
 | `changefeed` | `store` |
@@ -334,6 +335,20 @@ usage is documented in [docs/API.md](docs/API.md).
 - **Settings enforced:** `host`/`port`, `max_connections`,
   `max_receive_message_length`, `number_of_workers`,
   `slow_query_logging`. SIGINT/SIGTERM stop gracefully.
+
+---
+
+## webui
+
+**Web backend** in `web-ui/backend/webui` (not under `internal/`; the program
+is `web-ui/backend/main.go`). It is an HTTP front for a CharmeGo server: it
+serves the frontend, logs users in, keeps their CharmeGo token in an
+AES-256-GCM cookie (no server-side sessions), forwards allowed unary RPCs as
+JSON, and turns `MonitorService` streams into Server-Sent Events shared per
+session. It imports only the generated `server` API types, not the server.
+Details, flags and deployment: [docs/WEBUI.md](docs/WEBUI.md).
+The React app it serves is in `web-ui/frontend`; see
+[web-ui/frontend/README.md](web-ui/frontend/README.md).
 
 ---
 

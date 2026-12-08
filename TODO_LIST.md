@@ -111,9 +111,9 @@ Design: [docs/superpowers/specs/2026-12-04-web-ui-design.md](docs/superpowers/sp
 - [x] **P2** `QueryService.List`: paged, ID-ordered listing for every engine.
 - [x] **P2** Change capture (every changed record, reported by the engines on
       commit) and `MonitorService` (`Health`, `Stats`, `Watch`, catalog feed).
-- [ ] **P2** `charmego-webui` backend: encrypted cookie sessions, CSRF
+- [x] **P2** `charmego-webui` backend: encrypted cookie sessions, CSRF
       header, generic JSON RPC endpoint, SSE with per-session fan-out.
-- [ ] **P2** `web-ui/` app: dashboard, databases and stores, live records and
+- [x] **P2** `web-ui/` app: dashboard, databases and stores, live records and
       graph, search, analytics, users and grants.
 - [ ] **P2** TLS between the web backend and CharmeGo (see Server section);
       required before production now that this hop crosses a network.
