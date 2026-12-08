@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.11)
+# CharmeGo target architecture (v7.12)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,14 +10,18 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.10
+## Changes from v7.11
 
-v7.11 folds in two points from a seventh review.
+v7.12 adds a web IDE to the client tier: WYSIWYG editing of graphs and
+queries, and an SQL editor.
 
-| # | Change | Gap it closes |
+| # | Change | Why |
 |---|---|---|
-| P1 | Replacement mounts (seal, merge, vacuum, switching a provisional build for the registered file) reuse the pinned bytes of what they replace and use a maintenance reserve while old and new overlap. Admission control applies only to new mounts | On a node with a full pinned pool, the mount that would free a memtable was refused |
-| P2 | Each shard replica keeps a local segment manifest with a checksum and a provisional flag per file. The log is truncated past a seal only once the segment is durable and listed. If no registered file appears, a provisional build may be registered | A replica that restarted with a provisional build and a truncated log could not start |
+| Q1 | Web IDE in Tier 1 with three surfaces over one query model: graph editor, visual query builder, SQL editor | The client tier only named a "web UI"; what it lets a user do was not part of the architecture |
+| Q2 | Two stages: stage A runs on today's RPCs; stage B adds SQL/PGQ text when the query language arrives (M6) | SQL does not exist yet, and the IDE should not wait for it |
+| Q3 | One grammar: syntax errors, completion data and plans come from the server (`Parse`, `Explain`, catalog introspection) | A second parser in the browser would drift from the server's |
+| Q4 | Every IDE edit is an ordinary transaction: one `Batch` with checks, under the user's grants and RLS | WYSIWYG editing must not become a second write path |
+| Q5 | Drawing and text stay in sync in both directions inside a drawable subset; outside it the drawing is read-only | Not every SQL/PGQ query can be drawn |
 
 ## Blueprint
 
@@ -32,6 +36,23 @@ v7.11 folds in two points from a seventh review.
   Tokens expire (token TTL, default 1 h); expired → FAILED_PRECONDITION "re-read"
   The Go SDK and the web app keep the latest token per session and send AT_LEAST by default;
   every record returned carries its version (the LSN of its last change)
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ WEB IDE (in the web UI; three surfaces over one query model)                                     │
+│ 1. GRAPH EDITOR (WYSIWYG, exists today): edit nodes, edges and metadata on the canvas; changes   │
+│    stay pending and are drawn; Save = one Batch with "unchanged since X" checks; server          │
+│    updates are held back while edits are unsaved                                                 │
+│ 2. VISUAL QUERY BUILDER (WYSIWYG): draw a pattern of nodes, edges, filters and a vector-         │
+│    similarity block. Stage A: it runs as RPC calls. Stage B (M6): it generates SQL/PGQ MATCH     │
+│    text, and text edits update the drawing while the text stays inside the drawable subset;      │
+│    outside it the drawing is read-only and marked "text only"                                    │
+│ 3. SQL EDITOR (stage B, M6): schema-aware completion; errors and plans from the server's         │
+│    parser (one grammar, none in the browser); EXPLAIN panel with the plan, filter path F1–F5,    │
+│    shards and segments touched and the read point; results as a grid and as a graph; a cell is   │
+│    editable when its row maps to one record → one Batch with checks                              │
+│ SHARED: consistency selector (SNAPSHOT | AT_LEAST | BOUNDED) with stale and degraded badges;     │
+│    cancel and deadlines; results streamed and paged (top_k ≤ 100); read-only for READ grants;    │
+│    saved queries and history in a per-user system store                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ====================================================================================================
                                                │ TLS 1.3 + HTTP/2
                                                ▼
@@ -43,7 +64,9 @@ v7.11 folds in two points from a seventh review.
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ API SURFACES (both compile to the same physical ops)                                             │
 │  ├── RPC API: Insert/Upsert/Batch(CAS)/Get/Search/List/Analytics — first-class, stable           │
-│  └── SQL/PGQ: ISO SQL:2023 Part 16 MATCH + VECTOR_DISTANCE() — milestone M6, not before          │
+│  ├── SQL/PGQ: ISO SQL:2023 Part 16 MATCH + VECTOR_DISTANCE() — milestone M6, not before          │
+│  └── IDE support: catalog introspection (stores, schemas, attribute states), Parse and           │
+│      Explain (M6), streamed results, Cancel                                                      │
 │ TRANSACTIONS: one request each. Read-modify-write = read at X, then one Batch with               │
 │   "unchanged since X" checks on the records read → ABORTED if any of them changed                │
 │ BINDER: single authorization point — grants + RLS read from the PD catalog                       │
@@ -418,6 +441,11 @@ Concurrency control per engine:
 | 50 | Read wait and write throttle | Throttle from 1 s of lag; reads wait up to their deadline, at most 5 s | A 2 s read wait with a 5 s throttle threshold | Writes to a lagging store slow down earlier. |
 | 51 | Memory for replacements | Reuse the pinned bytes of what is replaced, plus a maintenance reserve sized for one full segment | Admission control on every mount | About 288 MB of pinned memory per node is kept free; a node runs as many replacements at once as the reserve covers. |
 | 52 | Provisional builds across restarts | Local segment manifest with a checksum and a provisional flag per file | Reject any file whose hash differs from the registry | Startup handles three cases (registered, provisional, corrupt); a provisional file can stay in use for a while. |
+| 53 | Query grammar in the IDE | One grammar: the server's parser, through `Parse` and `Explain` | A second parser in the browser | Error marks and completion need a round trip, so they are debounced. |
+| 54 | Drawing and text | Two-way sync inside a drawable subset; read-only drawing outside it | Always two-way, or only generating text from the drawing | Some valid queries cannot be edited by drawing. |
+| 55 | Editing query results | Only rows that map to one record, saved as an ordinary `Batch` with checks | Editing any result set | Joined and aggregated results are read-only. |
+| 56 | IDE before SQL exists | The visual builder runs on RPC calls until M6 | Wait for M6 | The builder's query model has to map to both RPC calls and SQL/PGQ. |
+| 57 | Saved queries and history | A per-user system store in the database | Browser storage | They count against the database's quota and need a reserved store name. |
 
 ## Invariants
 
@@ -513,6 +541,12 @@ The spec proves these; the simulator checks them.
 39. **A registered file always follows.** For every sealed LSN range, some
     replica registers a segment: the builder, or any replica holding a valid
     provisional build.
+40. **IDE edits are ordinary transactions.** Nothing the IDE does bypasses
+    `Batch`, grants or RLS.
+41. **Round trip.** For a query inside the drawable subset, text → drawing
+    → text gives an equivalent query.
+42. **One grammar.** Every syntax error and plan the IDE shows comes from
+    the server that would run the query.
 
 ## Defaults and SLO assumptions
 
@@ -550,6 +584,7 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | p99 write commit (3 voters, same region) | 10 ms |
 | p99 filtered hybrid search (10M vectors, top_k 10, NVMe) | 50 ms |
 | Recall@10 floor (recall canary alert) | 0.95 |
+| IDE checks while typing | `Parse` after 300 ms without a keystroke; query text up to 64 KB |
 
 ## Milestones from the current code
 
@@ -562,6 +597,8 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, pinned and evictable memory parts with a maintenance reserve, local segment manifest, slot → id arrays, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
 | **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with per-shard cursors, per-store backpressure and on-demand watermarks relayed to followers, split entries in the parent's log, build-once segment shipping with content hashes, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F5 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
+| **UI-A** IDE stage A (after M0; needs no cluster work) | Visual query builder on RPC calls, catalog introspection, cancel, consistency selector, saved queries; the graph editor moves to "unchanged since X" checks when record versions arrive (M3) | Graph canvas editor in `web-ui/frontend`, `QueryService`, `MonitorService` |
+| **UI-B** IDE stage B (with M6) | SQL editor, `Parse` and `Explain`, EXPLAIN panel, two-way sync of drawing and text, editable result grid, streamed results | Stage A's query model |
 
 ## Open questions
 
