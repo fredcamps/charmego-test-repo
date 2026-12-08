@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.13)
+# CharmeGo target architecture (v7.14)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,17 +10,14 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.12
+## Changes from v7.13
 
-v7.13 folds in five points from a review of the web IDE.
+v7.14 folds in two points from a review of v7.13.
 
 | # | Change | Gap it closes |
 |---|---|---|
-| R1 | Session tokens are kept by the browser app and sent in the request message, only for the store queried. The cookie holds the login and nothing else | The doc did not say where the web app keeps tokens; a shard → index map does not fit in a cookie or a header |
-| R2 | `Search` accepts "similar to record X" as well as a raw vector. The server reads X's vector at the snapshot point, under the caller's grants and RLS | The visual builder had no practical way to give a query vector |
-| R3 | Run history stays in the browser. Saved queries move to a system database with per-user rows and a per-user quota (replaces decision 57) | A user with only READ could not save queries, and history went through a tenant's log, archive and PITR |
-| R4 | Records get a revision on the single node in M0, returned by reads and checkable in `Batch`. In M3 the revision becomes the LSN | Today's atomic check covers metadata only, so two concurrent edits to one node's edges could lose an update |
-| R5 | `Parse` and completion run while typing. `Explain` runs only on request, in two forms: plan only (catalog statistics, no shard touched) and explain-and-run | The doc did not rule out an `Explain` on every typing pause |
+| S1 | The M0 revision is the database's commit sequence number, one counter per database, stamped on every record a commit changes. On the move to M3, and on any restore, the log starts above the highest version in the data | A Raft log starting at index 1 would make record versions go backwards, against invariant 46 |
+| S2 | The system database is created on the first saved-query write, by the system and idempotently. Listing saved queries without it returns an empty list; an embedded library never creates it | A process that never serves the web IDE would carry an unused database |
 
 ## Blueprint
 
@@ -36,7 +33,8 @@ v7.13 folds in five points from a review of the web IDE.
   The Go SDK and the browser app keep the latest token per session, in memory, and send
   AT_LEAST by default. Tokens travel in the request message, only for the store queried;
   never in the cookie or in a header
-  Every record returned carries its version (a revision; from M3 the LSN of its last change)
+  Every record returned carries its version: the database's commit sequence number at its last
+  change (from M3 that number is the LSN; the log continues above every earlier version)
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ WEB IDE (in the web UI; three surfaces over one query model)                                     │
 │ 1. GRAPH EDITOR (WYSIWYG, exists today): edit nodes, edges and metadata on the canvas; changes   │
@@ -75,7 +73,8 @@ v7.13 folds in five points from a review of the web IDE.
 │  │   caller's grants and RLS, and then searches; the vector never goes through the client        │
 │  └── IDE support: catalog introspection (stores, schemas, attribute states), Parse (automatic    │
 │      while typing; parser and cached catalog only) and Explain (on request) from M6,             │
-│      streamed results, Cancel; SYSTEM DATABASE for saved queries (rows owned by their user)      │
+│      streamed results, Cancel; SYSTEM DATABASE for saved queries (rows owned by their user),     │
+│      created by the system on the first save, never at start-up                                  │
 │ TRANSACTIONS: one request each. Read-modify-write = read at X, then one Batch with               │
 │   "unchanged since X" checks on the records read → ABORTED if any of them changed                │
 │ BINDER: single authorization point — grants + RLS read from the PD catalog                       │
@@ -302,6 +301,7 @@ v7.13 folds in five points from a review of the web IDE.
 │   + audit log; SeaweedFS is never on the query path                                              │
 │ • Envelope encryption KEK → DEK vN: rotation = new DEK; revocation = re-encrypt job              │
 │ • Backup = snapshot + sealed segments + log | PITR = restore + replay to an LSN or time          │
+│ • A restore, and the M0 → M3 upgrade, start the log above the highest version in the data        │
 │ • NVMe log truncation waits only for QuorumCommittedLSN and ArchivedLSN                          │
 │ • ARCHIVE OUTAGE: disk 70% → alert | 85% → throttle writes | 95% → archive_outage_policy:        │
 │   block (default: stop writes, keep PITR) or shrink_pitr (truncate, record the PITR gap)         │
@@ -457,8 +457,9 @@ Concurrency control per engine:
 | 57 | Saved queries and history | Saved queries in a system database, one row per query, owned by its user, with a per-user quota; run history in the browser | A per-user store inside each tenant database, or a grant exception for READ users | One more Raft group; saved queries are not in a tenant's backup; history does not follow the user to another browser. |
 | 58 | Where session tokens live | In the browser app's memory, sent in the request message for the store queried | In the login cookie, or in a request header | A page reload drops the tokens, so the first read after it is a plain `SNAPSHOT` read. |
 | 59 | Query vector for "find similar" | `like_record_id`, resolved by the server at the snapshot point; raw vectors are also accepted | The client downloads the vector and sends it back; an embedding service inside the product | One more read before the search; text or images must be embedded outside CharmeGo. |
-| 60 | Record versions before replication | A per-record revision from M0 that becomes the LSN in M3 | Wait for M3; compare metadata only | 8 B per record and a format change in M0; clients treat the version as opaque. |
+| 60 | Record versions before replication | From M0, the database's commit sequence number, stamped on each record a commit changes; the M3 log continues from it | Wait for M3; compare metadata only; a counter per record | 8 B per record and a format change in M0; clients treat the version as opaque. |
 | 61 | `Explain` | Only on request; plan-only uses catalog statistics, explain-and-run executes the query | An `Explain` on every typing pause | The plan-only form shows estimates, and they can differ from what a run does. |
+| 62 | When the system database exists | Created on the first saved-query write, by the system through the PD, idempotently | Created at start-up, or when the web gateway is enabled | The first save in a cluster is slower; code that lists saved queries must accept that the database is missing. |
 
 ## Invariants
 
@@ -567,8 +568,10 @@ The spec proves these; the simulator checks them.
 45. **Typing costs no data access.** Nothing the IDE does on a keystroke
     reads a shard or a database group; only an explicit run or explain does.
 46. **Versions only grow.** A record's version increases with every
-    change to its fields or edges, also across the move from revisions to
-    LSNs.
+    change to its fields or edges, also across the M0 → M3 upgrade and across
+    a restore: a log never starts at or below a version already in its data.
+47. **No IDE cost without the IDE.** A process that never receives a
+    saved-query write holds no system database.
 
 ## Defaults and SLO assumptions
 
@@ -614,14 +617,14 @@ Starting values to validate with benchmarks; none is a measurement yet.
 
 | Milestone | Builds | Reuses from the repo today |
 |---|---|---|
-| **M0** Harden the single node | Directory lock, journal compaction, automatic checkpoints, TLS, `context` on store operations, format versions, disk watermarks, record revisions returned by reads and checkable in `Batch` | `graph`, `vector`, `catalog`, `server` |
+| **M0** Harden the single node | Directory lock, journal compaction, automatic checkpoints, TLS, `context` on store operations, format versions, disk watermarks, a commit sequence number per database, stamped on records, returned by reads and checkable in `Batch` | `graph`, `vector`, `catalog`, `server` |
 | **M1** Runtime abstraction | `sim.Runtime`, the linter, a simulator covering single-node crashes and full disks | All packages (inject the runtime) |
 | **M2** Durable ordered log | One log per database, archive with outage policy, backup and PITR, a resumable `Watch`, audit log | `vector/wal` framing, `changefeed` |
-| **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, record versions become LSNs ("unchanged since X" checks in `Batch`), `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
+| **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, the log of each DB group starts above the last M0 sequence number, so record versions become LSNs without going backwards ("unchanged since X" checks in `Batch`), `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
 | **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, pinned and evictable memory parts with a maintenance reserve, local segment manifest, slot → id arrays, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
 | **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with per-shard cursors, per-store backpressure and on-demand watermarks relayed to followers, split entries in the parent's log, build-once segment shipping with content hashes, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F5 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
-| **UI-A** IDE stage A (after M0; needs no cluster work) | Visual query builder on RPC calls, `like_record_id` in `Search`, catalog introspection, cancel, consistency selector, run history in the browser, saved queries in the system database; the graph editor's save checks record revisions (M0) | Graph canvas editor in `web-ui/frontend`, `QueryService`, `MonitorService` |
+| **UI-A** IDE stage A (after M0; needs no cluster work) | Visual query builder on RPC calls, `like_record_id` in `Search`, catalog introspection, cancel, consistency selector, run history in the browser, saved queries in the system database (created on the first save); the graph editor's save checks record revisions (M0) | Graph canvas editor in `web-ui/frontend`, `QueryService`, `MonitorService` |
 | **UI-B** IDE stage B (with M6) | SQL editor, `Parse` while typing, `Explain` on request (plan only, explain and run), EXPLAIN panel, two-way sync of drawing and text, editable result grid, streamed results | Stage A's query model |
 
 ## Open questions
