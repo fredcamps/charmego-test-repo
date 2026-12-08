@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.12)
+# CharmeGo target architecture (v7.13)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,48 +10,53 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.11
+## Changes from v7.12
 
-v7.12 adds a web IDE to the client tier: WYSIWYG editing of graphs and
-queries, and an SQL editor.
+v7.13 folds in five points from a review of the web IDE.
 
-| # | Change | Why |
+| # | Change | Gap it closes |
 |---|---|---|
-| Q1 | Web IDE in Tier 1 with three surfaces over one query model: graph editor, visual query builder, SQL editor | The client tier only named a "web UI"; what it lets a user do was not part of the architecture |
-| Q2 | Two stages: stage A runs on today's RPCs; stage B adds SQL/PGQ text when the query language arrives (M6) | SQL does not exist yet, and the IDE should not wait for it |
-| Q3 | One grammar: syntax errors, completion data and plans come from the server (`Parse`, `Explain`, catalog introspection) | A second parser in the browser would drift from the server's |
-| Q4 | Every IDE edit is an ordinary transaction: one `Batch` with checks, under the user's grants and RLS | WYSIWYG editing must not become a second write path |
-| Q5 | Drawing and text stay in sync in both directions inside a drawable subset; outside it the drawing is read-only | Not every SQL/PGQ query can be drawn |
+| R1 | Session tokens are kept by the browser app and sent in the request message, only for the store queried. The cookie holds the login and nothing else | The doc did not say where the web app keeps tokens; a shard → index map does not fit in a cookie or a header |
+| R2 | `Search` accepts "similar to record X" as well as a raw vector. The server reads X's vector at the snapshot point, under the caller's grants and RLS | The visual builder had no practical way to give a query vector |
+| R3 | Run history stays in the browser. Saved queries move to a system database with per-user rows and a per-user quota (replaces decision 57) | A user with only READ could not save queries, and history went through a tenant's log, archive and PITR |
+| R4 | Records get a revision on the single node in M0, returned by reads and checkable in `Batch`. In M3 the revision becomes the LSN | Today's atomic check covers metadata only, so two concurrent edits to one node's edges could lose an update |
+| R5 | `Parse` and completion run while typing. `Explain` runs only on request, in two forms: plan only (catalog statistics, no shard touched) and explain-and-run | The doc did not rule out an `Explain` on every typing pause |
 
 ## Blueprint
 
 ```
 ====================================================================================================
 [ TIER 1: CLIENTS ]
-  Web UI (React + Vite) ── Connect-RPC (binary protobuf; JSON in dev) ── BFF keeps encrypted cookie
+  Web UI (React + Vite) ── Connect-RPC (binary protobuf; JSON in dev) ── BFF: encrypted LOGIN cookie
   Go SDK (public pkg/client) | grpcurl via reflection (behind a setting)
   Request meta : consistency = SNAPSHOT | AT_LEAST(token) | BOUNDED(max_lag)  (see matrix) + token
   Response meta: token {db_lsn | shard→raft_index}, read_lsn, is_stale, results_degraded,
                  no_global_cut (STANDALONE multi-shard), segments_searched / segments_skipped
   Tokens expire (token TTL, default 1 h); expired → FAILED_PRECONDITION "re-read"
-  The Go SDK and the web app keep the latest token per session and send AT_LEAST by default;
-  every record returned carries its version (the LSN of its last change)
+  The Go SDK and the browser app keep the latest token per session, in memory, and send
+  AT_LEAST by default. Tokens travel in the request message, only for the store queried;
+  never in the cookie or in a header
+  Every record returned carries its version (a revision; from M3 the LSN of its last change)
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ WEB IDE (in the web UI; three surfaces over one query model)                                     │
 │ 1. GRAPH EDITOR (WYSIWYG, exists today): edit nodes, edges and metadata on the canvas; changes   │
 │    stay pending and are drawn; Save = one Batch with "unchanged since X" checks; server          │
 │    updates are held back while edits are unsaved                                                 │
 │ 2. VISUAL QUERY BUILDER (WYSIWYG): draw a pattern of nodes, edges, filters and a vector-         │
-│    similarity block. Stage A: it runs as RPC calls. Stage B (M6): it generates SQL/PGQ MATCH     │
-│    text, and text edits update the drawing while the text stays inside the drawable subset;      │
-│    outside it the drawing is read-only and marked "text only"                                    │
-│ 3. SQL EDITOR (stage B, M6): schema-aware completion; errors and plans from the server's         │
-│    parser (one grammar, none in the browser); EXPLAIN panel with the plan, filter path F1–F5,    │
-│    shards and segments touched and the read point; results as a grid and as a graph; a cell is   │
-│    editable when its row maps to one record → one Batch with checks                              │
+│    similarity block. The block takes "similar to record X" (picked on the canvas; the server     │
+│    reads X's vector) or a pasted or uploaded raw vector. Stage A: it runs as RPC calls.          │
+│    Stage B (M6): it generates SQL/PGQ MATCH text, and text edits update the drawing while        │
+│    the text stays inside the drawable subset; outside it the drawing is read-only and            │
+│    marked "text only"                                                                            │
+│ 3. SQL EDITOR (stage B, M6): schema-aware completion and syntax errors while typing, from the    │
+│    server's parser (one grammar, none in the browser). EXPLAIN only on request: PLAN ONLY        │
+│    (from catalog statistics; touches no shard) or EXPLAIN AND RUN (adds the filter path          │
+│    F1–F5 taken, shards and segments touched and the read point). Results as a grid and as a      │
+│    graph; a cell is editable when its row maps to one record → one Batch with checks             │
 │ SHARED: consistency selector (SNAPSHOT | AT_LEAST | BOUNDED) with stale and degraded badges;     │
 │    cancel and deadlines; results streamed and paged (top_k ≤ 100); read-only for READ grants;    │
-│    saved queries and history in a per-user system store                                          │
+│    run history in the browser (IndexedDB); saved queries in the system database, one row         │
+│    per query, owned by its user, under a per-user quota                                          │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ====================================================================================================
                                                │ TLS 1.3 + HTTP/2
@@ -65,8 +70,12 @@ queries, and an SQL editor.
 │ API SURFACES (both compile to the same physical ops)                                             │
 │  ├── RPC API: Insert/Upsert/Batch(CAS)/Get/Search/List/Analytics — first-class, stable           │
 │  ├── SQL/PGQ: ISO SQL:2023 Part 16 MATCH + VECTOR_DISTANCE() — milestone M6, not before          │
-│  └── IDE support: catalog introspection (stores, schemas, attribute states), Parse and           │
-│      Explain (M6), streamed results, Cancel                                                      │
+│  ├── Search takes a raw vector or like_record_id: the query layer reads that record's vector     │
+│  │   at the snapshot point (3a for HYBRID, the owning shard for STANDALONE), under the           │
+│  │   caller's grants and RLS, and then searches; the vector never goes through the client        │
+│  └── IDE support: catalog introspection (stores, schemas, attribute states), Parse (automatic    │
+│      while typing; parser and cached catalog only) and Explain (on request) from M6,             │
+│      streamed results, Cancel; SYSTEM DATABASE for saved queries (rows owned by their user)      │
 │ TRANSACTIONS: one request each. Read-modify-write = read at X, then one Batch with               │
 │   "unchanged since X" checks on the records read → ABORTED if any of them changed                │
 │ BINDER: single authorization point — grants + RLS read from the PD catalog                       │
@@ -445,7 +454,11 @@ Concurrency control per engine:
 | 54 | Drawing and text | Two-way sync inside a drawable subset; read-only drawing outside it | Always two-way, or only generating text from the drawing | Some valid queries cannot be edited by drawing. |
 | 55 | Editing query results | Only rows that map to one record, saved as an ordinary `Batch` with checks | Editing any result set | Joined and aggregated results are read-only. |
 | 56 | IDE before SQL exists | The visual builder runs on RPC calls until M6 | Wait for M6 | The builder's query model has to map to both RPC calls and SQL/PGQ. |
-| 57 | Saved queries and history | A per-user system store in the database | Browser storage | They count against the database's quota and need a reserved store name. |
+| 57 | Saved queries and history | Saved queries in a system database, one row per query, owned by its user, with a per-user quota; run history in the browser | A per-user store inside each tenant database, or a grant exception for READ users | One more Raft group; saved queries are not in a tenant's backup; history does not follow the user to another browser. |
+| 58 | Where session tokens live | In the browser app's memory, sent in the request message for the store queried | In the login cookie, or in a request header | A page reload drops the tokens, so the first read after it is a plain `SNAPSHOT` read. |
+| 59 | Query vector for "find similar" | `like_record_id`, resolved by the server at the snapshot point; raw vectors are also accepted | The client downloads the vector and sends it back; an embedding service inside the product | One more read before the search; text or images must be embedded outside CharmeGo. |
+| 60 | Record versions before replication | A per-record revision from M0 that becomes the LSN in M3 | Wait for M3; compare metadata only | 8 B per record and a format change in M0; clients treat the version as opaque. |
+| 61 | `Explain` | Only on request; plan-only uses catalog statistics, explain-and-run executes the query | An `Explain` on every typing pause | The plan-only form shows estimates, and they can differ from what a run does. |
 
 ## Invariants
 
@@ -547,6 +560,15 @@ The spec proves these; the simulator checks them.
     → text gives an equivalent query.
 42. **One grammar.** Every syntax error and plan the IDE shows comes from
     the server that would run the query.
+43. **The cookie is only a login.** No session token or query state is
+    stored in it.
+44. **Similar-to is a read.** A search by `like_record_id` fails exactly
+    when the caller could not read that record.
+45. **Typing costs no data access.** Nothing the IDE does on a keystroke
+    reads a shard or a database group; only an explicit run or explain does.
+46. **Versions only grow.** A record's version increases with every
+    change to its fields or edges, also across the move from revisions to
+    LSNs.
 
 ## Defaults and SLO assumptions
 
@@ -584,21 +606,23 @@ Starting values to validate with benchmarks; none is a measurement yet.
 | p99 write commit (3 voters, same region) | 10 ms |
 | p99 filtered hybrid search (10M vectors, top_k 10, NVMe) | 50 ms |
 | Recall@10 floor (recall canary alert) | 0.95 |
-| IDE checks while typing | `Parse` after 300 ms without a keystroke; query text up to 64 KB |
+| IDE checks while typing | `Parse` after 300 ms without a keystroke; a newer keystroke cancels the one in flight; query text up to 64 KB |
+| Saved queries per user | 1,000 queries, 64 KB each |
+| Run history in the browser | the last 500 runs per database |
 
 ## Milestones from the current code
 
 | Milestone | Builds | Reuses from the repo today |
 |---|---|---|
-| **M0** Harden the single node | Directory lock, journal compaction, automatic checkpoints, TLS, `context` on store operations, format versions, disk watermarks | `graph`, `vector`, `catalog`, `server` |
+| **M0** Harden the single node | Directory lock, journal compaction, automatic checkpoints, TLS, `context` on store operations, format versions, disk watermarks, record revisions returned by reads and checkable in `Batch` | `graph`, `vector`, `catalog`, `server` |
 | **M1** Runtime abstraction | `sim.Runtime`, the linter, a simulator covering single-node crashes and full disks | All packages (inject the runtime) |
 | **M2** Durable ordered log | One log per database, archive with outage policy, backup and PITR, a resumable `Watch`, audit log | `vector/wal` framing, `changefeed` |
-| **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, record versions and "unchanged since X" checks in `Batch`, `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
+| **M3** Replication | `etcd-io/raft` DB groups, learners, membership changes, embedded PD with DR snapshots, ReadIndex reads, record versions become LSNs ("unchanged since X" checks in `Batch`), `hnsw` stores in Raft snapshots, lag metrics | `store.Apply` as the state machine |
 | **M4** Storage engines | B+tree, buffer manager, MVCC graph; vector tier: several sealed segments per store with tiered merge, immutable memtable queue, node-wide off-heap memtable budget, pinned and evictable memory parts with a maintenance reserve, local segment manifest, slot → id arrays, write backpressure, vacuum by deleted share, PQ codes in RAM, off-heap delete arrays by slot, per-segment ID index, metadata columns and side indexes, maximum segment size, `begin_lsn` in sectors, O_DIRECT sector reads, recall canary | `vector.DB` (WAL + HNSW memtable + checkpoint), `diskann` (Vamana, sector layout, CRC footer), `hnsw`, `olap` (CSR) |
 | **M5** Vector shards | Vbuckets, virtual shard 0 and extraction, outbox with per-shard cursors, per-store backpressure and on-demand watermarks relayed to followers, split entries in the parent's log, build-once segment shipping with content hashes, split and merge with shared segments, per-shard delete arrays, flatten-at-mount for inherited segments and chained tokens, segment registry, filter paths F1–F5 | `sssp` and `olap` stay on learners |
 | **M6** Query language | SQL/PGQ on top of the RPC ops | `QueryService` |
-| **UI-A** IDE stage A (after M0; needs no cluster work) | Visual query builder on RPC calls, catalog introspection, cancel, consistency selector, saved queries; the graph editor moves to "unchanged since X" checks when record versions arrive (M3) | Graph canvas editor in `web-ui/frontend`, `QueryService`, `MonitorService` |
-| **UI-B** IDE stage B (with M6) | SQL editor, `Parse` and `Explain`, EXPLAIN panel, two-way sync of drawing and text, editable result grid, streamed results | Stage A's query model |
+| **UI-A** IDE stage A (after M0; needs no cluster work) | Visual query builder on RPC calls, `like_record_id` in `Search`, catalog introspection, cancel, consistency selector, run history in the browser, saved queries in the system database; the graph editor's save checks record revisions (M0) | Graph canvas editor in `web-ui/frontend`, `QueryService`, `MonitorService` |
+| **UI-B** IDE stage B (with M6) | SQL editor, `Parse` while typing, `Explain` on request (plan only, explain and run), EXPLAIN panel, two-way sync of drawing and text, editable result grid, streamed results | Stage A's query model |
 
 ## Open questions
 
