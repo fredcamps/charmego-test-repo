@@ -9,12 +9,21 @@ const state = vi.hoisted(() => ({
   edges: new Set<string>(),
   layouts: [] as { name: string; ids: string[] }[],
   core: null as unknown,
-  handlers: new Map<string, (ev: unknown) => void>(),
+  handlers: new Map<string, (...args: unknown[]) => void>(),
+  ungrabbed: new Set<string>(),
+  // The edgehandles instance: its options and the calls made on it.
+  eh: null as null | { options: Record<string, unknown>; calls: string[]; active: boolean },
 }));
 
 vi.mock("cytoscape", () => {
   const el = (id: string) => ({
     id: () => id,
+    same: (o: { id: () => string }) => o.id() === id,
+    outerWidth: () => 30,
+    outerHeight: () => 30,
+    grabify: () => state.ungrabbed.delete(id),
+    ungrabify: () => state.ungrabbed.add(id),
+    hasClass: (c: string) => state.classes.get(id)?.has(c) ?? false,
     empty: () => !state.nodes.has(id) && !state.edges.has(id),
     data: () => undefined,
     remove: () => {
@@ -53,7 +62,25 @@ vi.mock("cytoscape", () => {
     layout: (o: { name: string }) => ({ run: () => state.layouts.push({ name: o.name, ids: [...state.nodes.keys()] }) }),
     // on(event, handler) or on(event, selector, handler)
     on: (...args: unknown[]) => {
-      state.handlers.set(args.slice(0, -1).join(" "), args[args.length - 1] as (ev: unknown) => void);
+      state.handlers.set(args.slice(0, -1).join(" "), args[args.length - 1] as (...a: unknown[]) => void);
+    },
+    container: () => null,
+    edgehandles: (options: Record<string, unknown>) => {
+      const eh = { options, calls: [] as string[], active: false };
+      state.eh = eh;
+      return {
+        start: (n: { id: () => string }) => {
+          eh.calls.push(`start ${n.id()}`);
+          eh.active = true;
+        },
+        stop: () => {
+          eh.calls.push("stop");
+          eh.active = false;
+        },
+        targetNode: { nonempty: () => false },
+        unpreview: () => undefined,
+        destroy: () => eh.calls.push("destroy"),
+      };
     },
     fit: () => undefined,
     destroy: () => undefined,
@@ -72,6 +99,8 @@ beforeEach(() => {
   state.edges.clear();
   state.layouts = [];
   state.handlers.clear();
+  state.ungrabbed.clear();
+  state.eh = null;
 });
 afterEach(() => vi.useRealTimers());
 
@@ -180,15 +209,100 @@ test("taps go to the node, edge and background callbacks", () => {
   expect(onTapBackground).toHaveBeenCalledWith({ x: 1, y: 2 });
 });
 
-test("Delete and Backspace on the canvas delete in select mode only", () => {
+test("Delete and Backspace on the canvas delete, except read-only", () => {
   const onDeleteKey = vi.fn();
-  const { rerender } = render(<GraphView {...base} nodes={[]} edges={[]} onDeleteKey={onDeleteKey} />);
+  const { unmount } = render(<GraphView {...base} nodes={[]} edges={[]} onDeleteKey={onDeleteKey} />);
   const canvas = screen.getByRole("img", { name: "Graph" });
   fireEvent.keyDown(canvas, { key: "Delete" });
   fireEvent.keyDown(canvas, { key: "Backspace" });
   fireEvent.keyDown(canvas, { key: "a" });
   expect(onDeleteKey).toHaveBeenCalledTimes(2);
-  rerender(<GraphView {...base} nodes={[]} edges={[]} onDeleteKey={onDeleteKey} mode="connect" />);
-  fireEvent.keyDown(canvas, { key: "Delete" });
+  unmount();
+  render(<GraphView {...base} nodes={[]} edges={[]} onDeleteKey={onDeleteKey} readOnly />);
+  fireEvent.keyDown(screen.getByRole("img", { name: "Graph" }), { key: "Delete" });
   expect(onDeleteKey).toHaveBeenCalledTimes(2);
+});
+
+const at = (id: string) => ({ id: () => id });
+/** The fake core's element for id, as handlers receive it. */
+const elOf = (id: string) => (state.core as { getElementById: (i: string) => unknown }).getElementById(id);
+const fire = (key: string, ...args: unknown[]) => act(() => state.handlers.get(key)!(...args));
+
+test("edgehandles complete calls onConnect", () => {
+  const onConnect = vi.fn();
+  render(<GraphView {...base} nodes={[node("a"), node("b")]} edges={[]} onConnect={onConnect} />);
+  const o = state.eh!.options as {
+    snap: boolean;
+    canConnect: (s: unknown, t: unknown) => boolean;
+    edgeParams: (s: unknown, t: unknown) => unknown;
+  };
+  expect(o.snap).toBe(true);
+  expect(o.canConnect(elOf("a"), at("a"))).toBe(false);
+  expect(o.canConnect(elOf("a"), at("b"))).toBe(true);
+  expect(o.edgeParams(at("a"), at("b"))).toEqual({});
+  // The extension's temporary edge is removed; the real edge comes back through props.
+  state.nodes.set("a", { x: 0, y: 0 });
+  const temp = { remove: vi.fn() };
+  fire("ehcomplete", { position: { x: 100, y: 0 } }, elOf("a"), at("b"), temp);
+  expect(temp.remove).toHaveBeenCalled();
+  expect(onConnect).toHaveBeenCalledWith("a", "b");
+  // Released over the source, snapping found a neighbour: no edge.
+  onConnect.mockClear();
+  fire("ehcomplete", { position: { x: 5, y: 0 } }, elOf("a"), at("b"), { remove: vi.fn() });
+  expect(onConnect).not.toHaveBeenCalled();
+});
+
+test("readOnly disables edgehandles", () => {
+  render(<GraphView {...base} nodes={[node("a"), node("b")]} edges={[]} onConnect={vi.fn()} readOnly />);
+  expect(state.eh).toBeNull();
+  expect(state.handlers.has("ehcomplete")).toBe(false);
+  expect(state.handlers.has("tapstart node")).toBe(false);
+});
+
+test("a node drag without the handle does not call onConnect", () => {
+  const onConnect = vi.fn();
+  render(<GraphView {...base} nodes={[node("a"), node("b")]} edges={[]} onConnect={onConnect} />);
+  state.nodes.set("a", { x: 100, y: 100 });
+  const a = elOf("a");
+  // Hovering a node shows its handle.
+  fire("mouseover node", { target: a, position: { x: 100, y: 100 } });
+  expect(has("a", "eh-hover")).toBe(true);
+  // The centre moves the node: no edge gesture starts.
+  fire("mousemove node", { target: a, position: { x: 101, y: 100 } });
+  fire("tapstart node", { target: a, position: { x: 101, y: 100 } });
+  expect(state.eh!.calls).toEqual([]);
+  expect(state.ungrabbed.has("a")).toBe(false);
+  // The border is the handle: the node does not move and the edge gesture starts.
+  fire("mousemove node", { target: a, position: { x: 114, y: 100 } });
+  expect(state.ungrabbed.has("a")).toBe(true);
+  expect(has("a", "eh-grip")).toBe(true);
+  fire("tapstart node", { target: a, position: { x: 114, y: 100 } });
+  expect(state.eh!.calls).toEqual(["start a"]);
+  // Leaving the border lets the node move again.
+  fire("ehstop", {}, a);
+  fire("mousemove node", { target: a, position: { x: 100, y: 100 } });
+  expect(state.ungrabbed.has("a")).toBe(false);
+  fire("mouseout node", { target: a, position: { x: 200, y: 200 } });
+  expect(has("a", "eh-hover")).toBe(false);
+  expect(onConnect).not.toHaveBeenCalled();
+});
+
+test("cancel and Esc stop an edge drag", () => {
+  const props = { ...base, nodes: [node("a"), node("b")], edges: [], onConnect: vi.fn() };
+  const { rerender } = render(<GraphView {...props} cancel={0} />);
+  state.nodes.set("a", { x: 100, y: 100 });
+  const a = elOf("a");
+  const start = () => {
+    fire("mousemove node", { target: a, position: { x: 114, y: 100 } });
+    fire("tapstart node", { target: a, position: { x: 114, y: 100 } });
+    fire("ehstart", {}, a);
+  };
+  start();
+  rerender(<GraphView {...props} cancel={1} />);
+  expect(state.eh!.calls).toEqual(["start a", "stop"]);
+  fire("ehstop", {}, a);
+  start();
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(state.eh!.calls).toEqual(["start a", "stop", "start a", "stop"]);
+  expect(props.onConnect).not.toHaveBeenCalled();
 });

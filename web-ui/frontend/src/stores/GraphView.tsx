@@ -1,6 +1,7 @@
 import cytoscape from "cytoscape";
 import { type KeyboardEvent, useEffect, useRef } from "react";
 import type { GraphEdge, GraphNode } from "../lib/graph";
+import { attachEdgeHandles, isDrawing } from "../lib/cyEdgeHandles";
 import { boxOf, firstLayout, forceLayout, LAYING_OUT, moveTo } from "../lib/cyLayout";
 import { type Box, edgeWidth, placeNew } from "../lib/graphLayout";
 
@@ -27,15 +28,17 @@ export type GraphViewProps = {
   relayout?: number;
   /** Layout notices for display near the canvas; null clears. */
   onLayoutNotice?: (notice: string | null) => void;
-  /** Node taps go to onSelect in every mode; the caller decides what a tap means. Delete applies in select mode only. */
-  mode?: "select" | "connect" | "add";
-  /** Display only: node taps still select, but there are no edit modes, Delete key, or background and edge taps. */
+  /** Display only: node taps still select, but there are no edge handles, Delete key, or background and edge taps. */
   readOnly?: boolean;
   onSelect: (id: string) => void;
   /** A tap on empty canvas, in model coordinates. */
   onTapBackground?: (pos: { x: number; y: number }) => void;
   onTapEdge?: (id: string) => void;
-  /** Delete or Backspace pressed while the canvas has the focus (select mode). */
+  /** A drag from a node's border (its edge handle) dropped on another node. */
+  onConnect?: (from: string, to: string) => void;
+  /** Each change drops an edge drag in progress. */
+  cancel?: number;
+  /** Delete or Backspace pressed while the canvas has the focus. */
   onDeleteKey?: () => void;
   /** Positions for nodes added by a click; they are put there instead of being placed. */
   pending?: Map<string, { x: number; y: number }>;
@@ -107,6 +110,11 @@ const STYLE: cytoscape.StylesheetJson = [
   { selector: "edge.deleted", style: { "line-color": DELETED, "target-arrow-color": DELETED, opacity: 0.4 } },
   { selector: "node:selected", style: { "border-color": SELECTED, "border-width": 4 } },
   { selector: "edge:selected", style: { "line-color": SELECTED, "target-arrow-color": SELECTED } },
+  // Edge handles: a halo on the hovered node, stronger while the pointer is on its border.
+  { selector: "node.eh-hover", style: { "underlay-color": HIGHLIGHT, "underlay-padding": 6, "underlay-opacity": 0.3 } },
+  { selector: "node.eh-grip, node.eh-source", style: { "underlay-color": HIGHLIGHT, "underlay-padding": 6, "underlay-opacity": 0.7 } },
+  { selector: "node.eh-ghost-node", style: { width: 1, height: 1, opacity: 0, label: "" } },
+  { selector: "edge.eh-ghost-edge, edge.eh-preview", style: { width: 2, label: "", "line-color": HIGHLIGHT, "target-arrow-color": HIGHLIGHT } },
   { selector: ".flash", style: { "background-color": SELECTED, "border-color": SELECTED, "border-width": 4 } },
 ];
 
@@ -119,20 +127,22 @@ export function GraphView({
   status,
   relayout,
   onLayoutNotice,
-  mode: modeProp = "select",
   readOnly = false,
   onSelect,
   onTapBackground,
   onTapEdge,
+  onConnect,
+  cancel,
   onDeleteKey,
   pending,
 }: GraphViewProps) {
-  const mode = readOnly ? "select" : modeProp;
   const box = useRef<HTMLDivElement>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
   // Cytoscape handlers are bound once; they read the latest callbacks through this ref.
-  const handlers = useRef({ onSelect, onTapBackground, onTapEdge });
-  handlers.current = { onSelect, onTapBackground, onTapEdge };
+  const handlers = useRef({ onSelect, onTapBackground, onTapEdge, onConnect });
+  handlers.current = { onSelect, onTapBackground, onTapEdge, onConnect };
+  const edgeHandles = useRef<{ cancel: () => void } | null>(null);
+  const lastCancel = useRef(cancel);
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const notice = useRef(onLayoutNotice);
@@ -153,6 +163,7 @@ export function GraphView({
         focus();
         handlers.current.onTapEdge?.(ev.target.id());
       });
+      edgeHandles.current = attachEdgeHandles(cy, (from, to) => handlers.current.onConnect?.(from, to));
     }
     cy.on("tap", "node", (ev) => {
       focus();
@@ -161,9 +172,16 @@ export function GraphView({
     cyRef.current = cy;
     return () => {
       cyRef.current = null;
+      edgeHandles.current = null;
       cy.destroy();
     };
   }, []);
+
+  useEffect(() => {
+    if (cancel === lastCancel.current) return;
+    lastCancel.current = cancel;
+    edgeHandles.current?.cancel();
+  }, [cancel]);
 
   // Sync data. An empty canvas filling up gets the first-load layout; later additions are
   // placed beside their neighbours without moving anything; updates never run a layout.
@@ -180,11 +198,12 @@ export function GraphView({
     }
     let added: string[] = [];
     cy.batch(() => {
+      // An edge being drawn keeps the extension's elements until the drag ends.
       cy.edges().forEach((e) => {
-        if (!wantedEdges.has(e.id())) e.remove();
+        if (!wantedEdges.has(e.id()) && !isDrawing(e)) e.remove();
       });
       cy.nodes().forEach((n) => {
-        if (!wanted.has(n.id())) n.remove();
+        if (!wanted.has(n.id()) && !isDrawing(n)) n.remove();
       });
       for (const n of nodes) {
         const data = { id: n.id, label: n.label, directed: n.directed };
@@ -277,7 +296,7 @@ export function GraphView({
   }, [flash]);
 
   const onKeyDown = (e: KeyboardEvent) => {
-    if (readOnly || mode !== "select" || (e.key !== "Delete" && e.key !== "Backspace")) return;
+    if (readOnly || (e.key !== "Delete" && e.key !== "Backspace")) return;
     e.preventDefault();
     onDeleteKey?.();
   };
@@ -285,7 +304,7 @@ export function GraphView({
   return (
     <div
       ref={box}
-      className={`graph-canvas mode-${mode}`}
+      className="graph-canvas"
       role="img"
       aria-label="Graph"
       tabIndex={0}

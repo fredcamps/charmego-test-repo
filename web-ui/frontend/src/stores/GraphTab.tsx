@@ -235,6 +235,21 @@ export function GraphTab({ database, store, info }: { database: string; store: s
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
   }, [unsaved]);
+  // A press anywhere outside the canvas, inspector, toolbars and key prompt goes back to plain select.
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const editBarRef = useRef<HTMLDivElement>(null);
+  const promptRef = useRef<HTMLFormElement>(null);
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const inspectorRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const inside = [toolbarRef, editBarRef, promptRef, canvasRef, inspectorRef];
+    const onDown = (e: PointerEvent) => {
+      if (inside.some((r) => r.current?.contains(e.target as Node))) return;
+      edRef.current.cancelInteraction();
+    };
+    document.addEventListener("pointerdown", onDown);
+    return () => document.removeEventListener("pointerdown", onDown);
+  }, []);
   const graph = ed.graph;
   const inspected = ed.inspected;
   const highlight = useMemo(() => ({ nodes: matches, edges: [] as string[] }), [matches]);
@@ -265,7 +280,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
           {error}
         </p>
       )}
-      <div className="toolbar">
+      <div className="toolbar" ref={toolbarRef}>
         <span>{total === null ? "Loading" : `${records.size} of ${total} nodes`}</span>
         <button onClick={() => void loadMore()} disabled={!canMore}>
           Load more
@@ -279,12 +294,7 @@ export function GraphTab({ database, store, info }: { database: string; store: s
         </label>
         <button onClick={() => void search()}>Search</button>
       </div>
-      <div className="toolbar graph-edit-bar">
-        {(["select", "connect", "add"] as const).map((m) => (
-          <button key={m} aria-pressed={ed.mode === m} onClick={() => ed.changeMode(m)} disabled={ed.saving}>
-            {m === "select" ? "Select" : m === "connect" ? "Connect" : "Add node"}
-          </button>
-        ))}
+      <div className="toolbar graph-edit-bar" ref={editBarRef}>
         <button onClick={askRelayout} disabled={nodeCount === 0}>
           Re-layout
         </button>
@@ -343,17 +353,9 @@ export function GraphTab({ database, store, info }: { database: string; store: s
         </div>
       )}
       {ed.prompt !== null && (
-        <form className="inline-form" onSubmit={ed.submitNewNode}>
+        <form className="inline-form" onSubmit={ed.submitNewNode} ref={promptRef}>
           <label>
-            New node key{" "}
-            <input
-              autoFocus
-              value={ed.newKey}
-              onChange={(e) => ed.setNewKey(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") ed.setPrompt(null);
-              }}
-            />
+            New node key <input autoFocus value={ed.newKey} onChange={(e) => ed.setNewKey(e.target.value)} />
           </label>
           <button type="submit">Add</button>
           <button type="button" onClick={() => ed.setPrompt(null)}>
@@ -361,7 +363,6 @@ export function GraphTab({ database, store, info }: { database: string; store: s
           </button>
         </form>
       )}
-      {ed.connectFrom !== null && <p className="muted">Connect from {ed.connectFrom}: pick the target node. Esc cancels.</p>}
       {ed.picking !== null && <p className="muted">Pick the new target node. Esc cancels.</p>}
       {ed.editError !== null && (
         <p className="error" role="alert">
@@ -374,23 +375,26 @@ export function GraphTab({ database, store, info }: { database: string; store: s
           {layoutNotice}
         </p>
       )}
-      <GraphView
-        nodes={graph.nodes}
-        edges={graph.edges}
-        status={graph.status}
-        highlight={highlight}
-        flash={flash}
-        relayout={relayout}
-        onLayoutNotice={setLayoutNotice}
-        mode={ed.mode}
-        onSelect={ed.tapNode}
-        onTapBackground={ed.tapBackground}
-        onTapEdge={ed.tapEdge}
-        onDeleteKey={ed.saving ? undefined : ed.deleteSelection}
-        pending={ed.positions}
-      />
+      <div ref={canvasRef}>
+        <GraphView
+          nodes={graph.nodes}
+          edges={graph.edges}
+          status={graph.status}
+          highlight={highlight}
+          flash={flash}
+          relayout={relayout}
+          onLayoutNotice={setLayoutNotice}
+          onSelect={ed.tapNode}
+          onTapBackground={ed.tapBackground}
+          onTapEdge={ed.tapEdge}
+          onConnect={ed.connect}
+          cancel={ed.cancelDrag}
+          onDeleteKey={ed.saving ? undefined : ed.deleteSelection}
+          pending={ed.positions}
+        />
+      </div>
       {ed.selection !== null && (
-        <aside aria-label="Inspector">
+        <aside aria-label="Inspector" ref={inspectorRef}>
           <GraphInspector
             selection={ed.selection}
             edits={ed.edits}

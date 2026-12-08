@@ -22,13 +22,11 @@ import { conflicts, fetchRecords, SaveError, saveEdits, type StoreRef } from "..
 import { draftOf, schemaProblems } from "../lib/record";
 import type { Selection } from "./GraphInspector";
 
-export type Mode = "select" | "connect" | "add";
-
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /**
- * Graph tab editor state: pending edits, the mode, the selection, and what canvas taps, Save and
- * Discard do. records are the loaded records; setRecords updates them after a save; onError shows
+ * Graph tab editor state: pending edits, the selection, and what canvas clicks and drags, Save
+ * and Discard do. records are the loaded records; setRecords updates them after a save; onError shows
  * a failure that is not the save's own.
  */
 export function useGraphEditor({
@@ -46,18 +44,18 @@ export function useGraphEditor({
 }) {
   // Canvas edits, kept until Save or Discard.
   const [edits, setEdits] = useState<Edits>(noEdits);
-  const [mode, setMode] = useState<Mode>("select");
   const [selection, setSelection] = useState<Selection>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  // Add node: where the user clicked, while the key prompt is open.
+  // A new node: where the user clicked, while the key prompt is open.
   const [prompt, setPrompt] = useState<{ x: number; y: number } | null>(null);
   const [newKey, setNewKey] = useState("");
-  // Connect: the source picked first. Pick target: the edge being rewired by a click.
-  const [connectFrom, setConnectFrom] = useState<string | null>(null);
+  // Pick target: the edge being rewired by a click.
   const [picking, setPicking] = useState<string | null>(null);
+  // Bumped to drop an edge drag in progress on the canvas.
+  const [cancelDrag, setCancelDrag] = useState(0);
   // Canvas positions of nodes added by a click.
   const [positions, setPositions] = useState<Map<string, { x: number; y: number }>>(new Map());
   // The latest edits, for actions that finish after a Get; and whether a save is running.
@@ -83,24 +81,24 @@ export function useGraphEditor({
   );
   const minWeight = Math.max(1, schema?.edges?.minWeight ?? 1);
 
-  // Esc cancels a connect or a target pick in progress.
+  // Esc cancels the key prompt or a target pick in progress (the canvas cancels an edge drag).
   useEffect(() => {
-    if (connectFrom === null && picking === null) return;
+    if (prompt === null && picking === null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      setConnectFrom(null);
+      setPrompt(null);
       setPicking(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [connectFrom, picking]);
+  }, [prompt, picking]);
 
-  const changeMode = (m: Mode) => {
-    setMode(m);
-    setConnectFrom(null);
-    setPicking(null);
+  // Back to plain select: no key prompt, edge drag or target pick, and nothing selected.
+  const cancelInteraction = () => {
     setPrompt(null);
-    setEditError(null);
+    setPicking(null);
+    setCancelDrag((n) => n + 1);
+    setSelection(null);
   };
 
   // While a save runs the canvas does not take edits: Save clears pending when it succeeds.
@@ -176,34 +174,34 @@ export function useGraphEditor({
       });
       return;
     }
-    if (mode !== "connect") {
-      setSelection({ kind: "node", id });
-      return;
-    }
-    if (connectFrom === null) {
-      if (onCanvas(id)) {
-        setConnectFrom(id);
-        setEditError(null);
-      } else setEditError(`Record ${id} not found`);
-      return;
-    }
-    if (id === connectFrom) return;
-    const from = connectFrom;
-    withTarget(id, () => {
-      setConnectFrom(null);
-      update((e, loaded) => {
-        const next = addEdge(e, loaded, from, id, minWeight);
-        return { edits: next, select: { kind: "edge", id: edgeIdFor(currentRecords(next, loaded), from, id) } };
-      });
-    });
+    setSelection({ kind: "node", id });
   };
 
+  // A drag from one node's edge handle to another: a new edge, with the schema's minimum weight.
+  const connect = (from: string, to: string) => {
+    if (from === to || savingRef.current) return;
+    if (!onCanvas(from)) {
+      setEditError(`Record ${from} not found`);
+      return;
+    }
+    withTarget(to, () =>
+      update((e, loaded) => {
+        const next = addEdge(e, loaded, from, to, minWeight);
+        return { edits: next, select: { kind: "edge", id: edgeIdFor(currentRecords(next, loaded), from, to) } };
+      }),
+    );
+  };
+
+  // A click on blank canvas opens the key prompt for a new node there.
   const tapBackground = (pos: { x: number; y: number }) => {
-    if (mode === "add" && !savingRef.current) {
-      setPrompt(pos);
-      setNewKey("");
-      setEditError(null);
-    } else if (mode === "select") setSelection(null);
+    setPicking(null);
+    if (savingRef.current) {
+      setSelection(null);
+      return;
+    }
+    setPrompt(pos);
+    setNewKey("");
+    setEditError(null);
   };
 
   const submitNewNode = (e: FormEvent) => {
@@ -212,7 +210,7 @@ export function useGraphEditor({
     const id = newKey.trim();
     const at = prompt;
     try {
-      edit(addNode(edits, records, id, schema?.edges?.directed ?? false, {}), { kind: "node", id });
+      edit(addNode(edits, records, id, schema?.edges?.directed ?? true, {}), { kind: "node", id });
       setPositions((m) => new Map(m).set(id, at));
       setPrompt(null);
     } catch (err) {
@@ -234,7 +232,6 @@ export function useGraphEditor({
     setConfirmDiscard(false);
     setSaveError(null);
     setEditError(null);
-    setConnectFrom(null);
     setPicking(null);
   };
 
@@ -242,7 +239,6 @@ export function useGraphEditor({
     const mine = gen.current;
     savingRef.current = true;
     setSaving(true);
-    setConnectFrom(null);
     setPicking(null);
     setPrompt(null);
     setSaveError(null);
@@ -362,8 +358,6 @@ export function useGraphEditor({
     setEdits(noEdits);
     setPositions(new Map());
     setSelection(null);
-    setMode("select");
-    setConnectFrom(null);
     setPicking(null);
     setPrompt(null);
     setSaveError(null);
@@ -374,8 +368,6 @@ export function useGraphEditor({
   return {
     graph,
     edits,
-    mode,
-    changeMode,
     selection: shown,
     inspected,
     count,
@@ -392,12 +384,14 @@ export function useGraphEditor({
     newKey,
     setNewKey,
     submitNewNode,
-    connectFrom,
     picking,
     setPicking,
     positions,
     tapNode,
     tapBackground,
+    connect,
+    cancelDrag,
+    cancelInteraction,
     tapEdge: (id: string) => setSelection({ kind: "edge", id }),
     deleteSelection,
     edit,

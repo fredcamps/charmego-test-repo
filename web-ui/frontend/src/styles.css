@@ -313,19 +313,14 @@ a {
   flex-wrap: wrap;
   margin: 6px 0;
 }
-.graph-edit-bar button[aria-pressed="true"] {
-  background: var(--accent-dark);
-  border-color: var(--accent-dark);
-  color: #fff;
-}
 .pending-count {
   font-weight: 600;
 }
 .graph-problems {
   margin: 4px 0;
 }
-.graph-canvas.mode-connect,
-.graph-canvas.mode-add {
+/* On a node's border, the edge handle: a drag draws an edge. */
+.graph-canvas.eh-grip {
   cursor: crosshair;
 }
 .graph aside[aria-label="Inspector"] {

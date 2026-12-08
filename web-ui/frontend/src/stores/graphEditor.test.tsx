@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider, useParams } from "react-router-dom";
 import { routes as appRoutes } from "../App";
@@ -74,7 +74,6 @@ async function renderEditor(
 const inspector = () => screen.getByRole("complementary", { name: "Inspector" });
 
 async function addNodeAt(user: ReturnType<typeof userEvent.setup>, key: string) {
-  await user.click(screen.getByRole("button", { name: "Add node" }));
   act(() => props().onTapBackground!({ x: 10, y: 20 }));
   await user.type(screen.getByLabelText("New node key"), key);
   await user.click(screen.getByRole("button", { name: "Add" }));
@@ -105,24 +104,81 @@ test("adding a node and saving sends one batch", async () => {
   await waitFor(() => expect(calls("QueryService/Get").map((c) => (c.body as { id: string }).id)).toContain("n1"));
 });
 
-test("connect adds an edge with the schema's min weight", async () => {
-  const user = await renderEditor({}, { schema: { fields: {}, allowUnknown: true, edges: { minWeight: 2 } } });
-  await user.click(screen.getByRole("button", { name: "Connect" }));
-  act(() => props().onSelect("a"));
-  act(() => props().onSelect("b"));
+test("no mode buttons", async () => {
+  await renderEditor({});
+  for (const name of ["Select", "Connect", "Add node"]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+  expect(props()).not.toHaveProperty("mode");
+});
+
+test("clicking blank canvas opens the key prompt", async () => {
+  const user = await renderEditor({});
+  act(() => props().onTapBackground!({ x: 10, y: 20 }));
+  await user.type(screen.getByLabelText("New node key"), "n1{Enter}");
+  expect(props().status?.get("n1")).toBe("new");
+  expect(props().nodes.find((n) => n.id === "n1")).toMatchObject({ directed: true });
+  expect(props().pending?.get("n1")).toEqual({ x: 10, y: 20 });
+  expect(within(inspector()).getByRole("heading", { name: "Node n1" })).toBeInTheDocument();
+  expect(within(inspector()).getByLabelText("Direction")).toHaveValue("directed");
+});
+
+test("a new canvas node is undirected when the schema says so", async () => {
+  const user = await renderEditor({}, { schema: { fields: {}, allowUnknown: true, edges: { directed: false } } });
+  act(() => props().onTapBackground!({ x: 10, y: 20 }));
+  await user.type(screen.getByLabelText("New node key"), "n1{Enter}");
+  expect(props().nodes.find((n) => n.id === "n1")).toMatchObject({ directed: false });
+});
+
+test("dragging from a node to another makes an edge", async () => {
+  await renderEditor({}, { schema: { fields: {}, allowUnknown: true, edges: { minWeight: 2 } } });
+  act(() => props().onConnect!("a", "b"));
   await waitFor(() => expect(within(inspector()).getByLabelText("Weight")).toHaveValue("2"));
+  expect(within(inspector()).getByRole("heading", { name: "Edge a → b" })).toBeInTheDocument();
   expect(screen.getByText("1 unsaved change")).toBeInTheDocument();
   expect(props().edges).toEqual([expect.objectContaining({ source: "a", target: "b", weight: 2 })]);
 });
 
-test("Esc cancels a connect in progress", async () => {
-  const user = await renderEditor({});
-  await user.click(screen.getByRole("button", { name: "Connect" }));
+test("connect to itself does nothing", async () => {
+  await renderEditor({});
+  act(() => props().onConnect!("a", "a"));
+  await settle();
+  expect(props().edges).toEqual([]);
+  expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
+  expect(screen.queryByRole("complementary", { name: "Inspector" })).not.toBeInTheDocument();
+});
+
+test("clicking outside cancels", async () => {
+  await renderEditor({});
   act(() => props().onSelect("a"));
-  expect(screen.getByText(/pick the target/i)).toBeInTheDocument();
+  act(() => props().onTapBackground!({ x: 10, y: 20 }));
+  expect(screen.getByLabelText("New node key")).toBeInTheDocument();
+  const cancel = props().cancel;
+  fireEvent.pointerDown(screen.getByRole("heading", { level: 1 }));
+  expect(screen.queryByLabelText("New node key")).not.toBeInTheDocument();
+  expect(screen.queryByRole("complementary", { name: "Inspector" })).not.toBeInTheDocument();
+  // the canvas is told to drop an edge drag in progress
+  expect(props().cancel).not.toBe(cancel);
+});
+
+test("clicking the inspector, the toolbar, the key prompt or the canvas is not outside", async () => {
+  await renderEditor({});
+  act(() => props().onSelect("a"));
+  fireEvent.pointerDown(within(inspector()).getByRole("heading", { name: "Node a" }));
+  expect(within(inspector()).getByRole("heading", { name: "Node a" })).toBeInTheDocument();
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Re-layout" }));
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Search" }));
+  fireEvent.pointerDown(screen.getByTestId("canvas"));
+  expect(within(inspector()).getByRole("heading", { name: "Node a" })).toBeInTheDocument();
+  act(() => props().onTapBackground!({ x: 10, y: 20 }));
+  fireEvent.pointerDown(screen.getByLabelText("New node key"));
+  expect(screen.getByLabelText("New node key")).toBeInTheDocument();
+});
+
+test("Esc cancels the key prompt", async () => {
+  const user = await renderEditor({});
+  act(() => props().onTapBackground!({ x: 10, y: 20 }));
+  await user.type(screen.getByLabelText("New node key"), "n1");
   await user.keyboard("{Escape}");
-  expect(screen.queryByText(/pick the target/i)).not.toBeInTheDocument();
-  act(() => props().onSelect("b"));
+  expect(screen.queryByLabelText("New node key")).not.toBeInTheDocument();
   expect(screen.queryByText(/unsaved change/)).not.toBeInTheDocument();
 });
 
@@ -166,9 +222,7 @@ test("connecting to a node that is not loaded checks it with Get", async () => {
     "QueryService/List": () => ({ records: [rec("a", ["z"]), rec("b")], nextPageToken: "" }),
     "QueryService/Get": (b) => ({ record: rec((b as { id: string }).id) }),
   });
-  await userEvent.setup().click(screen.getByRole("button", { name: "Connect" }));
-  act(() => props().onSelect("b"));
-  act(() => props().onSelect("z"));
+  act(() => props().onConnect!("b", "z"));
   await screen.findByText("1 unsaved change");
   expect(calls("QueryService/Get").map((c) => c.body)).toEqual([expect.objectContaining({ id: "z" })]);
   expect(props().edges.map((e) => `${e.source}>${e.target}`).sort()).toEqual(["a>z", "b>z"]);
@@ -225,14 +279,13 @@ test("editing controls are disabled while a save runs", async () => {
   act(() => props().onSelect("b"));
   await user.click(screen.getByRole("button", { name: "Save" }));
   await screen.findByText(/Editing is paused/);
-  for (const name of ["Select", "Connect", "Add node", "Save", "Discard"])
-    expect(screen.getByRole("button", { name })).toBeDisabled();
+  for (const name of ["Save", "Discard"]) expect(screen.getByRole("button", { name })).toBeDisabled();
   expect(within(inspector()).getByRole("button", { name: "Delete node" })).toBeDisabled();
   expect(within(inspector()).getByRole("button", { name: "Add metadata" })).toBeDisabled();
   expect(props().onDeleteKey).toBeUndefined();
   await act(async () => done());
   await waitFor(() => expect(screen.queryByText(/Editing is paused/)).not.toBeInTheDocument());
-  expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
+  expect(within(inspector()).getByRole("button", { name: "Add metadata" })).toBeEnabled();
 });
 
 test("delete key deletes the selection", async () => {
@@ -296,7 +349,7 @@ test("non-superuser still sees the editor; PERMISSION_DENIED shows in the save e
     { "DataService/Batch": () => apiError(403, "PERMISSION_DENIED", "no write access") },
     { session: alice },
   );
-  for (const name of ["Select", "Connect", "Add node", "Re-layout", "Save", "Discard"])
+  for (const name of ["Re-layout", "Save", "Discard"])
     expect(screen.getByRole("button", { name })).toBeInTheDocument();
   await addNodeAt(user, "n1");
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -317,11 +370,7 @@ const label = (id: string) => props().nodes.find((n) => n.id === id)?.label;
 const edgeList = () => props().edges.map((e) => `${e.source}>${e.target}`);
 const settle = () => act(() => new Promise((r) => setTimeout(r, 30)));
 
-async function connect(user: ReturnType<typeof userEvent.setup>, from: string, to: string) {
-  await user.click(screen.getByRole("button", { name: "Connect" }));
-  act(() => props().onSelect(from));
-  act(() => props().onSelect(to));
-}
+const connect = (from: string, to: string) => act(() => props().onConnect!(from, to));
 
 test("with nothing pending, live changes apply at once", async () => {
   await renderEditor({});
@@ -352,7 +401,7 @@ test("live changes wait while edits are pending", async () => {
 test('touched records are still marked "changed on server"', async () => {
   const server = serverOf([rec("a"), rec("b")]);
   const user = await renderEditor(server.routes);
-  await connect(user, "a", "b");
+  connect("a", "b");
   await screen.findByText("1 unsaved change");
   server.put(rec("a", [], { name: "A2" }));
   emit("change", change("CHANGE_KIND_UPDATE", rec("a", [], { name: "A2" })));
@@ -577,7 +626,7 @@ test("a ready while edits are pending waits; Save's pre-check still catches a re
   const user = await renderEditor({
     "QueryService/Get": () => apiError(404, "NOT_FOUND", "no such record"),
   });
-  await connect(user, "a", "b");
+  connect("a", "b");
   await screen.findByText("1 unsaved change");
   emit("ready");
   await screen.findByText("1 update from the server is waiting");
@@ -686,7 +735,6 @@ test("a save still running when the store changes leaves the new store alone", a
   expect(props().nodes.map((n) => n.id)).toEqual(["x"]);
   expect(ids("QueryService/Get")).toEqual([]);
   expect(screen.queryByText(/Editing is paused/)).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Connect" })).toBeEnabled();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
@@ -723,7 +771,7 @@ test("a connect whose Get is still pending is dropped by Discard", async () => {
   act(() => props().onSelect("b"));
   act(() => props().onDeleteKey!());
   await screen.findByText("1 unsaved change");
-  await connect(user, "a", "z");
+  connect("a", "z");
   await waitFor(() => expect(calls("QueryService/Get")).toHaveLength(1));
   await user.click(screen.getByRole("button", { name: "Discard" }));
   await user.click(screen.getByRole("button", { name: "Confirm discard" }));

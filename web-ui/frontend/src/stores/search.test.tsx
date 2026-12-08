@@ -28,6 +28,7 @@ vi.mock("cytoscape", () => {
     layout: () => ({ run: () => {} }),
     fit: () => {},
     on: () => {},
+    edgehandles: () => ({}),
     destroy: () => {},
   });
   return { default: Object.assign(make, { use: () => {} }) };

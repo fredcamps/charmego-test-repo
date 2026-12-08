@@ -164,6 +164,13 @@ reloads does not reopen it.
   log in again or fix the request first. A request with no valid session
   gets a plain 401 JSON response instead of a stream.
 
+### Sidebar
+
+The sidebar is one tree: `Dashboard` (`/`), `Users` (`/users`, superusers
+only), `Databases` (`/databases`), then each database (`/databases/<name>`)
+with its stores under it (`/db/<database>/<store>`). Every entry is a link and
+the current page is marked.
+
 ### Databases screen
 
 `/databases` lists the databases the session can see, with the access summary
@@ -184,7 +191,9 @@ A store page has the tabs `Details | Records | Search | Graph`, plus
 `| Analytics` for `graph-olap`. Graph appears only for the `graph` and
 `graph-olap` engines. The current tab is plain text; the others are links, and
 a store URL with no tab shows Details. Search rows have Edit and Delete
-buttons next to each hit; like the Records tab, they save at once.
+buttons next to each hit; like the Records tab, they save at once. The ID of
+an existing record is fixed: its input is disabled when you edit it, and only
+a new record's ID can be typed.
 
 **Details preview.** For graph stores the Details tab shows a read-only
 preview above the store details: up to 200 nodes (the first page of `List`),
@@ -200,15 +209,36 @@ on the canvas. It loads 500 nodes, then 1000 more per `Load more`, up to
 10000; neighbours that are not loaded appear as dashed placeholders, and
 `Expand` fetches them. Text search highlights matches.
 
-- **Modes:** Select (click a node or edge to inspect it; Delete or Backspace
-  removes the selection), Connect (click a source node, then a target, to add
-  an edge) and Add node (click empty canvas, then type the new key).
+- **Editing gestures** (there are no modes):
+  - Click blank canvas: a key prompt opens; Enter adds the node where you
+    clicked and opens it in the inspector. New nodes are directed unless the
+    schema sets `edges.directed` to false.
+  - Hover a node to show its edge handle, its border. Drag from the border
+    and drop on another node to add an edge from the first to the second,
+    with weight 1 (or the schema's minimum weight when that is above 1).
+    Dropping on blank canvas or on the source adds nothing. Dragging a node's
+    centre moves it.
+  - Click a node or an edge to open it in the inspector. Delete or Backspace
+    removes the selection.
+  - Esc cancels the key prompt or an edge drag. Clicking anywhere outside the
+    canvas, the inspector and the toolbars cancels them too and clears the
+    selection.
 - **Inspector:** edits metadata (typed by the store schema), edge weight and
-  edge target, and has Revert and Delete for the selection.
+  edge target, and has Revert and Delete for the selection. An edge offers
+  its direction, weight and Remove.
+- **Direction:** `Direction: directed | undirected` sets the `directed` flag
+  of the record that lists the edge, so it says `Changes every edge of <id>.`
+  The node inspector has the same control for every node. It is disabled when
+  the schema fixes `edges.directed`.
 - **Pending changes:** every edit stays in memory and is drawn on the canvas
   (new elements green, changed ones with a yellow border, deleted ones faded
-  red). The toolbar shows `N unsaved changes`. Live updates keep pending
-  changes; a record that changed on the server meanwhile is marked.
+  red). The toolbar shows `N unsaved changes`.
+- **Frozen while unsaved:** while there are pending changes, nothing from the
+  server changes the canvas. Live changes and reloads wait, and the toolbar
+  shows `N updates from the server are waiting`; a record with a pending
+  change that changed on the server is still marked `changed on server` or
+  `deleted on server`. After Save or Discard the waiting updates are read in
+  once. With nothing pending, live updates apply at once.
 - **Save** sends all pending changes as **one** `DataService/Batch`, so it is
   all-or-nothing. Before sending, it checks each changed record against the
   server; if one changed since you loaded it, Save stops with
