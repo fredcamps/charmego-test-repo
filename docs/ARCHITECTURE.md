@@ -1,4 +1,4 @@
-# CharmeGo target architecture (v7.6)
+# CharmeGo target architecture (v7.7)
 
 **Status:** target design, not the current code. The current architecture
 (single node, gRPC server, layered `internal/` packages) is described in
@@ -10,15 +10,16 @@ The same design runs as one process (embedded placement driver, one voter,
 no archive), so CharmeGo stays usable as a `go get` library while the
 distributed parts are added.
 
-## Changes from v7.5
+## Changes from v7.6
 
-v7.6 settles three edge cases found in a third review of the vector tier.
+v7.7 makes two things explicit that earlier versions left implied.
 
 | # | Change | Gap it closes |
 |---|---|---|
-| H1 | Queries can filter only on attributes in the PUBLIC schema state. STANDALONE stores support F3 and F4, which run on the shard. Each segment has a metadata column file. A segment missing a side index falls back to F2 in HYBRID stores and to a scan of its metadata columns in STANDALONE stores | F2 needs the DB group's indexes, which STANDALONE stores do not have; where record metadata lives on a shard was not stated |
-| H2 | A child flattens an inherited STANDALONE segment once, when it mounts it: versions alive at the fence become visible from the child's start, versions deleted before it become dead | Chained splits would have needed a chain of fence mappings on every read |
-| H3 | Maximum segment size of 4M vectors (split threshold / 2.5), for bulk builds and merges | One 8M-vector bulk segment inherited by both children of a split was expensive to rewrite; a 2M cap would hold a full shard at the write throttle |
+| J1 | New section *Transaction model (ACID and BASE)*: what is atomic, which isolation each read gets, and where behaviour is eventually consistent | The ACID and BASE boundaries were spread over the diagram and never stated |
+| J2 | Tier 3 is redrawn: a routing table, then **3a** the primary–replica group of each database, then **3b** the distributed vector shards. The placement driver is drawn beside the data path as the control plane | 3a was the control plane and 3b mixed both kinds of group, so it was unclear which request goes where |
+| J3 | Concurrency control stated per engine: MVCC plus commit-time validation (OCC) in the DB group, with one edge or one field as the conflict unit; one applier per vector shard, so no OCC there | "OCC validator" and "MVCC" appeared only as labels |
+| J4 | A STANDALONE batch is atomic per shard only; compare-and-set checks must stay inside one shard | Atomicity of multi-shard batches was undefined |
 
 ## Blueprint
 
@@ -67,7 +68,7 @@ v7.6 settles three edge cases found in a third review of the vector tier.
 └──────────────────────────────────────────────┬───────────────────────────────────────────────────┘
                                                ▼
 ====================================================================================================
-[ TIER 3a: CONTROL PLANE — PLACEMENT DRIVER (3-node Raft; embedded single voter in single-node) ]
+[ CONTROL PLANE (BESIDE THE DATA PATH) — PLACEMENT DRIVER: 3-node Raft; embedded in single-node ]
 ┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
 │ • Catalog: Cluster → Database (= tenant: quotas, placement, DEK ref) → Stores (mode, engine,     │
 │   schema)                                                                                        │
@@ -88,31 +89,62 @@ v7.6 settles three edge cases found in a third review of the vector tier.
 │ • Disaster recovery: PD snapshots to the archive; a lost PD is rebuilt from the last snapshot    │
 │   plus each group's self-reported {ranges, split_epoch, applied index, segment ids}              │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
-[ TIER 3b: DATA PLANE — etcd-io/raft groups over one batched multi-Raft transport ]
-┌─────────────────────────────────────────────┐  ┌─────────────────────────────────────────────────┐
-│ DB GROUP (one per database)                 │  │ VECTOR SHARDS (one Raft group each; own a       │
-│ LEADER                                      │  │ contiguous vbucket range)                       │
-│ • Group-commit Raft log = the WAL;          │  │ • Apply idempotent on (split_epoch, db_lsn)     │
-│   DB_LSN = this log's index                 │  │ • Vector tier (see Tier 4): HNSW memtable +     │
-│ • internal_id = vbucket(16b) ‖ seq(48b)     │  │   sealed DiskANN segments (own or shared)       │
-│   vbucket = hash(external_id) → no hot tail │  │ • SNAPSHOT@X: begin_lsn ≤ X (sector) and        │
-│ • STAGE M0 (default): VIRTUAL SHARD 0 inside│  │   end_lsn > X or absent (delete array, by slot) │
-│   the state machine, owns vbuckets 0..65535;│  │ • Reads wait until applied_lsn ≥ X, at most 2 s │
-│   no outbox, atomic hybrid commits          │  │   → then UNAVAILABLE (never hang)               │
-│ • M0 → M1 = the standard split protocol,    │  │ • Voters + optional learners (long scans)       │
-│   parent = virtual shard 0; size-triggered  │  │ • STANDALONE shards: same vbucket routing;      │
-│   extraction goes straight to ≥2 shards     │  │   own Raft log, tokens = raft_index             │
-│ • STAGE M≥1: Outbox streamer: only          │  │                                                 │
-│   LSN ≤ CommitIndex ────────────────────────┼──┼►COORDINATOR: merges M × top_k EXACT f32         │
-│   + AdvanceLSN heartbeat every 50 ms        │  │ distances (no cross-shard score bias);          │
-│ • BACKPRESSURE: if any shard of a store lags│  │ results_degraded only on timeouts or skipped    │
-│   > max_outbox_lag (5 s), hybrid writes to  │  │ segments                                        │
-│   that store are throttled; BOUNDED reads   │  │                                                 │
-│   keep working                              │  │                                                 │
-│ VOTERS: quorum / HA only                    │  │                                                 │
-│ LEARNERS (non-voting): CSR BFS, PAX OLAP,   │  │                                                 │
-│   BOUNDED reads; local MVCC GC              │  │                                                 │
-└─────────────────────────────────────────────┘  └─────────────────────────────────────────────────┘
+====================================================================================================
+[ TIER 3: ROUTER — in the query layer, from cached PD maps; etcd-io/raft groups, one batched
+  multi-Raft transport ]
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ REQUEST                                   GOES TO                                                │
+│ HYBRID write (graph, metadata, vectors)  → 3a: primary of that database                          │
+│ HYBRID read of graph or metadata         → 3a: primary, voter (ReadIndex) or learner (BOUNDED)   │
+│ HYBRID vector search, stage M0           → 3a only (the vector index lives in the DB group)      │
+│ HYBRID vector search, stage M≥1          → 3a picks X and resolves filters → 3b: every shard of  │
+│                                            the store → coordinator merges                        │
+│ STANDALONE write (Path A)                → 3b: the shard owning the vbucket of hash(external_id) │
+│ STANDALONE search                        → 3b: every shard of the store → coordinator merges     │
+│ Analytics (BFS, PageRank, OLAP)          → 3a: learners                                          │
+│ DDL, DCL, login                          → control plane (PD), then acked by 3a and 3b groups    │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+[ TIER 3a: PRIMARY–REPLICA GROUP — one Raft group per database; ACID source of truth ]
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ PRIMARY (Raft leader)                                                                            │
+│ • Group-commit Raft log = the WAL; one log entry per transaction; DB_LSN = this log's index      │
+│ • Read-write transactions are validated before they are proposed (OCC: compare-and-set checks    │
+│   and the versions they read); commit order = log order → serializable; conflict → ABORTED       │
+│ • Conflict unit = one record field or one edge, so adding edges to a hub node does not           │
+│   conflict with other edges of that node; single-operation writes are retried by the server      │
+│ • Reads use MVCC versions stamped with DB_LSN and never block writes                             │
+│ • internal_id = vbucket(16b) ‖ seq(48b); vbucket = hash(external_id) → no hot last shard         │
+│ • STAGE M0 (default): VIRTUAL SHARD 0 inside the state machine owns vbuckets 0..65535; the       │
+│   vector index commits in the same transaction; no outbox                                        │
+│ • M0 → M1 = the standard split protocol with virtual shard 0 as the parent; size-triggered       │
+│   extraction goes straight to ≥2 shards                                                          │
+│ REPLICAS                                                                                         │
+│ • Voters: quorum and failover; serve reads at X through ReadIndex                                │
+│ • Learners (non-voting): CSR BFS, PAX OLAP, BOUNDED reads; local MVCC GC                         │
+│ OUTBOX (stage M≥1)                                                                               │
+│ • Streams vector changes with LSN ≤ CommitIndex to 3b in commit order, plus an AdvanceLSN        │
+│   heartbeat every 50 ms                                                                          │
+│ • If any shard of a store lags > max_outbox_lag (5 s), hybrid writes to that store are           │
+│   throttled; BOUNDED reads keep working                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+                    │ outbox: committed changes only, ordered by DB_LSN (HYBRID stores, M≥1)
+                    ▼
+[ TIER 3b: DISTRIBUTED VECTOR SHARDS — one Raft group per vbucket range ]
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ • Each shard = leader + voters (+ optional learners for long scans); owns a contiguous           │
+│   vbucket range                                                                                  │
+│ • HYBRID shards hold a DERIVED index: they apply the outbox in order, idempotently on            │
+│   (split_epoch, db_lsn); a transaction's vectors become visible on every shard at one DB_LSN     │
+│ • STANDALONE shards are the SOURCE OF TRUTH for their records: own Raft log, ACID per shard,     │
+│   tokens = raft_index; a batch spanning shards is atomic per shard only                          │
+│ • Vector tier (see Tier 4): HNSW memtable + sealed DiskANN segments (own or shared)              │
+│ • SNAPSHOT@X: begin_lsn ≤ X (sector) and end_lsn > X or absent (delete array, by slot)           │
+│ • Reads wait until applied_lsn ≥ X, at most 2 s → then UNAVAILABLE (never hang)                  │
+│ • One applier per shard, in log order, so no OCC on the vector side; replicas may build          │
+│   different graphs, but the visible set of (id, begin_lsn, end_lsn) is identical                 │
+│ COORDINATOR (query layer): merges M × top_k EXACT f32 distances (no cross-shard score bias);     │
+│   results_degraded only on timeouts or skipped segments                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
   SPLIT PROTOCOL (virtual shard 0, hybrid and standalone alike; moves whole vbucket ranges):
    1. PD records split intent {parent, children, ranges}
    2. Children take references to the parent's sealed segments (filtered by their vbucket range);
@@ -217,6 +249,49 @@ v7.6 settles three edge cases found in a third review of the vector tier.
 ====================================================================================================
 ```
 
+## Transaction model (ACID and BASE)
+
+ACID is the default. Eventually consistent (BASE) behaviour exists only
+where a client asks for it (`BOUNDED` reads) or where a STANDALONE store
+spans several shards.
+
+A transaction is one request: a single write or an atomic `Batch` with
+compare-and-set checks. Interactive transactions over several requests are
+not part of this design.
+
+| Operation | Atomicity | Isolation | Durability | Model |
+|---|---|---|---|---|
+| HYBRID read-write transaction | All or nothing across graph, metadata and vectors of one database: one Raft log entry | Serializable: validated before proposal, committed in log order | Quorum-committed in the DB group | ACID |
+| HYBRID vector index, stage M0 | Part of the same commit | Same as above | Same as above | ACID |
+| HYBRID vector index, stage M≥1 | Applied after commit from the outbox; all of a transaction's vectors become visible at its `DB_LSN` | A read at X sees the transaction on every shard or on none | Each shard's own Raft log; rebuildable from the DB group's log | ACID as seen by `SNAPSHOT` and `AT_LEAST` reads (they wait for `applied_lsn ≥ X`) |
+| HYBRID read, `SNAPSHOT` | n/a | Snapshot isolation at X across the DB group and every shard | n/a | ACID |
+| HYBRID read, `AT_LEAST(token)` | n/a | State at or after the token; two reads may differ | n/a | Read-your-writes |
+| Any read, `BOUNDED(max_lag)` | n/a | A consistent state at most `max_lag` old | n/a | BASE |
+| Analytics on learners | n/a | Snapshot at the learner's applied LSN | n/a | BASE (bounded staleness) |
+| STANDALONE write within one shard | All or nothing | Serializable (one applier per shard), linearizable | Quorum-committed in the shard | ACID per shard |
+| STANDALONE batch spanning shards | Per shard only; the response reports each shard's outcome; compare-and-set checks must stay inside one shard | None across shards | Per shard | BASE |
+| STANDALONE search across shards | n/a | Each shard's latest state; `no_global_cut` is set | n/a | BASE |
+| DDL, DCL | One change at a time through the PD | Linearizable; online DDL keeps ≤ 2 schema versions live | PD Raft group | ACID |
+| Anything across databases | Not supported | n/a | n/a | n/a |
+
+Concurrency control per engine:
+
+- **Graph and metadata (3a):** MVCC for reads, commit-time validation (OCC)
+  for writes. The primary orders all commits, so writes are serializable
+  without two-phase locking. The conflict unit is one record field or one
+  edge; edge additions and removals are independent operations, so a hub
+  node with thousands of edges is not a contention point. A failed
+  validation returns `ABORTED`; the server retries single-operation writes.
+- **Vector index (3b, or virtual shard 0):** no OCC. One applier per shard
+  applies changes in log order; versions carry `begin_lsn` and `end_lsn`,
+  which is the MVCC that filters search results. Latches inside the HNSW
+  memtable are an implementation detail and do not affect visibility.
+- **Why the vector side is not simply BASE:** the index is updated after
+  the commit, but a `SNAPSHOT` read waits for it, so a search never shows a
+  vector whose record was deleted, and never misses one that was committed
+  before the read began. Clients that prefer speed over freshness choose
+  `BOUNDED`.
+
 ## Consistency matrix
 
 | Store mode | SNAPSHOT | AT_LEAST(token) | BOUNDED(max_lag) |
@@ -262,6 +337,10 @@ v7.6 settles three edge cases found in a third review of the vector tier.
 | 29 | Maximum segment size | 4M vectors (split threshold / 2.5), for bulk builds and merges | Unbounded segments, or a 2M cap | A full shard keeps up to 3 full-size segments that never merge together. Each child of a split rewrites only its half (≤ 2M vectors). |
 | 30 | Filters in STANDALONE stores | F3 and F4, evaluated on the shard | No filters, or indexes on a DB group | Filters by ID set (F1, F2) need a HYBRID store. |
 | 31 | When an attribute becomes filterable | Only in the PUBLIC schema state | As soon as some segments have its index | A new filter attribute is unusable until its backfill has been validated on every segment. |
+| 32 | Consistency of the vector index | Derived index with ACID visibility: reads wait for `applied_lsn ≥ X` | A BASE vector index (eventual consistency for every read) | `SNAPSHOT` and `AT_LEAST` reads can wait up to 2 s when a shard lags; `BOUNDED` gives the BASE behaviour on request. |
+| 33 | Concurrency control in the DB group | MVCC reads, OCC validation at commit, conflict unit = one field or one edge | Two-phase locking, or node-level conflicts | Read-write transactions can abort under contention on the same field or edge and must be retried. |
+| 34 | STANDALONE batches across shards | Atomic per shard only; compare-and-set checks confined to one shard | Two-phase commit across shards | A multi-shard batch can succeed on some shards and fail on others; stores that need atomicity use HYBRID mode. |
+| 35 | Transaction scope | One request (single write or `Batch`) | Interactive multi-request transactions | Read-modify-write needs compare-and-set and retries on the client. |
 
 ## Invariants
 
@@ -317,6 +396,15 @@ The spec proves these; the simulator checks them.
     schema state is PUBLIC.
 22. **Segment size bound.** No segment exceeds the maximum segment size,
     whether built by a seal, a merge or a bulk load.
+23. **Atomic visibility.** The effects of a HYBRID transaction become
+    visible at one `DB_LSN`: a read at X sees all of them, on every group,
+    or none.
+24. **Serializable writes.** The committed HYBRID transactions of a
+    database are equivalent to running them one at a time in log order.
+25. **Shard-local checks.** A compare-and-set check in a STANDALONE store
+    never spans shards.
+26. **Same visible set.** All replicas of a vector shard agree on the
+    set of (id, `begin_lsn`, `end_lsn`), even if their index graphs differ.
 
 ## Defaults and SLO assumptions
 
@@ -369,3 +457,7 @@ Starting values to validate with benchmarks; none is a measurement yet.
 - Maximum number of databases (Raft groups) per cluster and per node.
 - Whether multi-region deployments are in scope; every latency above
   assumes one region.
+- Whether a sealed segment is built once per shard group and shipped to
+  the other replicas, or built by each replica from the same LSN range.
+- Whether interactive transactions (several requests) are ever needed;
+  they would add server-side transaction state and timeouts.
