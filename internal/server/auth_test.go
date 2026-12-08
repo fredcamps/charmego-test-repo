@@ -5,9 +5,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/fredcamps/charmego/internal/changefeed"
 	"github.com/fredcamps/charmego/internal/store"
 )
 
@@ -294,5 +296,108 @@ func TestAuth_saveFailureRollsBack(t *testing.T) {
 	}
 	if users := a.Users(); len(users) != 1 {
 		t.Fatalf("users after failed save = %+v", users)
+	}
+}
+
+func TestAuth_publishesAccessChanges(t *testing.T) {
+	a, _ := openTestAuth(t)
+	b := changefeed.NewBroker()
+	a.SetBroker(b)
+	sub := b.Subscribe(changefeed.Filter{})
+	defer sub.Close()
+
+	next := func() changefeed.Event {
+		t.Helper()
+		select {
+		case e := <-sub.Events():
+			return e
+		case <-time.After(2 * time.Second):
+			t.Fatal("no event")
+		}
+		return changefeed.Event{}
+	}
+	expectUser := func(user string) {
+		t.Helper()
+		e := next()
+		if e.Catalog == nil || *e.Catalog != changefeed.AccessChanged || e.User != user {
+			t.Fatalf("event = %+v, want AccessChanged for %s", e, user)
+		}
+	}
+	expectNone := func() {
+		t.Helper()
+		select {
+		case e := <-sub.Events():
+			t.Fatalf("unexpected event %+v", e)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	if err := a.Grant("ghost", "db", PrivilegeRead); err == nil {
+		t.Fatal("grant to unknown user succeeded")
+	}
+	expectNone()
+
+	if err := a.CreateUser("ann", "ann-password", false); err != nil {
+		t.Fatal(err)
+	}
+	expectUser("ann")
+	if err := a.Grant("ann", "db", PrivilegeRead); err != nil {
+		t.Fatal(err)
+	}
+	expectUser("ann")
+	if err := a.Revoke("ann", "db"); err != nil {
+		t.Fatal(err)
+	}
+	expectUser("ann")
+	if err := a.Grant("ann", "db", PrivilegeRead); err != nil {
+		t.Fatal(err)
+	}
+	expectUser("ann")
+	if _, err := a.RevokeDatabase("db"); err != nil {
+		t.Fatal(err)
+	}
+	expectUser("ann")
+	if err := a.DropUser("ann"); err != nil {
+		t.Fatal(err)
+	}
+	expectUser("ann")
+	expectNone()
+}
+
+func TestAuth_copyGrants(t *testing.T) {
+	a, _ := openTestAuth(t)
+	for _, u := range []string{"ann", "bob", "cat"} {
+		a.CreateUser(u, u+"-password", false)
+	}
+	a.Grant("ann", "shop", PrivilegeRead)
+	a.Grant("ann", "store2", PrivilegeAdmin)
+	a.Grant("bob", "shop", PrivilegeWrite)
+	a.Grant("cat", AllDatabases, PrivilegeRead)
+
+	got, err := a.CopyGrants("shop", "store2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"ann", "bob"}) {
+		t.Fatalf("CopyGrants = %v", got)
+	}
+	grants := map[string]map[string]Privilege{}
+	for _, u := range a.Users() {
+		grants[u.Name] = u.Grants
+	}
+	if g := grants["ann"]; g["store2"] != PrivilegeRead || g["shop"] != PrivilegeRead || len(g) != 2 {
+		t.Errorf("ann = %v", g)
+	}
+	if g := grants["bob"]; g["store2"] != PrivilegeWrite || g["shop"] != PrivilegeWrite || len(g) != 2 {
+		t.Errorf("bob = %v", g)
+	}
+	if g := grants["cat"]; len(g) != 1 || g[AllDatabases] != PrivilegeRead {
+		t.Errorf("cat = %v", g)
+	}
+
+	for _, tc := range [][2]string{{"*", "x"}, {"shop", "*"}} {
+		if _, err := a.CopyGrants(tc[0], tc[1]); !errors.Is(err, store.ErrInvalid) {
+			t.Errorf("CopyGrants(%q, %q) = %v, want ErrInvalid", tc[0], tc[1], err)
+		}
 	}
 }

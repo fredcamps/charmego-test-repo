@@ -39,8 +39,8 @@ type olapStore struct {
 
 var _ Analytical = (*olapStore)(nil)
 
-func openOLAP(path string) (*olapStore, error) {
-	g, err := openGraph(path)
+func openOLAP(path string, onCommit func(Commit)) (*olapStore, error) {
+	g, err := openGraph(path, onCommit)
 	if err != nil {
 		return nil, err
 	}

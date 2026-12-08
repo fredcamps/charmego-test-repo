@@ -39,6 +39,13 @@ type Tx[T any] struct {
 	undo    undoLog[T]
 	ops     []Op[T]
 	done    bool
+	// quiet suppresses the graph's commit hook (journal replay).
+	quiet bool
+	// created holds the nodes this transaction created; touched holds the
+	// nodes it added or updated; removed maps a node it removed to its key.
+	created map[*GraphNode[T]]bool
+	touched map[*GraphNode[T]]bool
+	removed map[*GraphNode[T]]string
 }
 
 // Begin starts a transaction on g, waiting for any open transaction or reader
@@ -59,7 +66,12 @@ func (g *Graph[T]) Begin() (*Tx[T], error) {
 // begin starts a transaction that commits to journal (nil for none).
 func (g *Graph[T]) begin(journal Journal[T]) *Tx[T] {
 	g.mu.Lock()
-	return &Tx[T]{graph: g, journal: journal, undo: newUndoLog[T]()}
+	return &Tx[T]{
+		graph: g, journal: journal, undo: newUndoLog[T](),
+		created: make(map[*GraphNode[T]]bool),
+		touched: make(map[*GraphNode[T]]bool),
+		removed: make(map[*GraphNode[T]]string),
+	}
 }
 
 // Transaction runs fn inside a transaction on g.
@@ -79,12 +91,13 @@ func (g *Graph[T]) Transaction(fn func(tx *Tx[T]) error) error {
 	if g == nil {
 		return &IntegrityError{Message: "cannot begin a transaction on a nil graph"}
 	}
-	return g.run(g.journal, fn)
+	return g.run(g.journal, false, fn)
 }
 
 // run implements [Graph.Transaction] with an explicit journal.
-func (g *Graph[T]) run(journal Journal[T], fn func(tx *Tx[T]) error) error {
+func (g *Graph[T]) run(journal Journal[T], quiet bool, fn func(tx *Tx[T]) error) error {
 	tx := g.begin(journal)
+	tx.quiet = quiet
 	committed := false
 	defer func() {
 		if !committed {
@@ -122,6 +135,9 @@ func (tx *Tx[T]) Commit() error {
 			tx.undo.restore()
 			return fmt.Errorf("graph: commit rolled back, journal append failed: %w", err)
 		}
+	}
+	if hook := tx.graph.hook; hook != nil && !tx.quiet && tx.successes() > 0 {
+		hook(tx.committed())
 	}
 	tx.graph.compactIfSparse()
 	return nil
@@ -167,10 +183,13 @@ func (tx *Tx[T]) Add(key string, metadata T, directed bool, relations ...map[str
 		return nil, err
 	}
 
+	mark := len(tx.undo.order)
 	tx.undo.saveNodes(edgeTargets(edges)...)
 
 	node := newNode(key, metadata, directed, edges)
-	tx.undo.saveCreated(node)
+	tx.undo.saveCreated(node, mark)
+	tx.created[node] = true
+	tx.touched[node] = true
 	tx.undo.push(g.appendNode(node))
 	tx.record(OpAdd, key, metadata, directed, edges)
 	return node, nil
@@ -202,6 +221,7 @@ func (tx *Tx[T]) Update(key string, metadata T, directed bool, relations ...map[
 	tx.undo.saveNodes(node)
 	tx.undo.saveNodes(node.targets()...)
 	tx.undo.saveNodes(edgeTargets(edges)...)
+	tx.touched[node] = true
 
 	updated, err := node.update(metadata, directed, edges, true)
 	if err != nil {
@@ -233,6 +253,7 @@ func (tx *Tx[T]) Remove(key string) error {
 	tx.undo.saveNodes(node)
 	tx.undo.saveNodes(node.targets()...)
 	tx.undo.saveNodes(node.referrers()...)
+	tx.removed[node] = key
 
 	node.destroy()
 	tx.undo.push(g.unlinkNode(node))
@@ -393,7 +414,9 @@ func (tx *Tx[T]) relationMaps(specs []EdgeSpec) ([]map[string]any, error) {
 // target of such a relation, is recorded, so restoring the recorded nodes
 // also restores every inbound count they affect.
 type undoLog[T any] struct {
-	nodes   map[*GraphNode[T]]nodeSnapshot[T]
+	nodes map[*GraphNode[T]]nodeSnapshot[T]
+	// order lists the recorded nodes in first-touch order.
+	order   []*GraphNode[T]
 	actions []func()
 }
 
@@ -433,6 +456,7 @@ func (u *undoLog[T]) saveNodes(nodes ...*GraphNode[T]) {
 		}
 		if _, saved := u.nodes[n]; !saved {
 			u.nodes[n] = n.capture()
+			u.order = append(u.order, n)
 		}
 	}
 }
@@ -440,10 +464,15 @@ func (u *undoLog[T]) saveNodes(nodes ...*GraphNode[T]) {
 // saveCreated records a node created by the transaction as having no
 // relations, so a rollback detaches it from its targets before it is
 // discarded.
-func (u *undoLog[T]) saveCreated(n *GraphNode[T]) {
+//
+// The node is placed at position at of the first-touch order, ahead of the
+// targets recorded since, because the operation that created it touched it
+// first.
+func (u *undoLog[T]) saveCreated(n *GraphNode[T], at int) {
 	snapshot := n.capture()
 	snapshot.relations = nil
 	u.nodes[n] = snapshot
+	u.order = slices.Insert(u.order, at, n)
 }
 
 // restore puts every recorded node and structural change back to its
@@ -508,4 +537,46 @@ func (s nodeSnapshot[T]) restoreInto(n *GraphNode[T]) {
 		relations[i] = r.rel
 	}
 	n.relations = relations
+}
+
+// successes reports how many operations succeeded, journal or not.
+func (tx *Tx[T]) successes() int {
+	return len(tx.touched) + len(tx.removed)
+}
+
+// committed builds the report of the transaction for the commit hook.
+//
+// Preconditions:
+//   - The caller holds the graph's write lock and no node lock.
+func (tx *Tx[T]) committed() Committed[T] {
+	var c Committed[T]
+	for _, n := range tx.undo.order {
+		if key, gone := tx.removed[n]; gone {
+			if !tx.created[n] {
+				c.Removed = append(c.Removed, key)
+			}
+			continue
+		}
+		if tx.touched[n] || tx.undo.nodes[n].relationsDiffer(n) {
+			c.Changed = append(c.Changed, n)
+		}
+	}
+	return c
+}
+
+// relationsDiffer reports whether n's relations are not those of the
+// snapshot: a different count, relation, target or weight.
+func (s nodeSnapshot[T]) relationsDiffer(n *GraphNode[T]) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if len(n.relations) != len(s.relations) {
+		return true
+	}
+	for i, rel := range n.relations {
+		target, weight := rel.snapshot()
+		if rel != s.relations[i].rel || target != s.relations[i].Target || weight != s.relations[i].Weight {
+			return true
+		}
+	}
+	return false
 }

@@ -253,6 +253,8 @@ func (n *GraphNode[T]) Relations() []Edge[T] {
 type Graph[T any] struct {
 	mu      sync.RWMutex
 	journal Journal[T]
+	// hook, if set, receives every committed transaction; guarded by mu.
+	hook func(Committed[T])
 	// nodes keeps insertion order; a nil entry marks a removed node until the
 	// list is compacted at commit.
 	nodes []*GraphNode[T]
@@ -264,6 +266,38 @@ type Graph[T any] struct {
 	// closes them at commit once they make up half of nodes, so
 	// len(nodes) == len(index) + holes at all times.
 	holes int
+}
+
+// Committed describes what a committed transaction changed.
+//
+// Changed holds every node the transaction created or modified that still
+// exists, including neighbors whose relations changed, each once, in
+// first-touch order. Removed holds the keys of the nodes it removed; a node
+// created and removed in the same transaction is in neither.
+type Committed[T any] struct {
+	Changed []*GraphNode[T]
+	Removed []string
+}
+
+// SetCommitHook installs fn to be called by every commit that had successful
+// operations; nil clears it.
+//
+// Specification:
+//   - fn runs inside Commit, after the journal append succeeded, with the
+//     graph's write lock held. It must not call methods of the graph or its
+//     transactions (they would deadlock); it may read the nodes it receives
+//     through Key, Directed, Metadata and Relations.
+//   - Rolled back transactions, failed commits and journal replay do not
+//     call fn.
+//
+// Concurrency: safe for concurrent use; waits for an open transaction.
+func (g *Graph[T]) SetCommitHook(fn func(Committed[T])) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.hook = fn
+	g.mu.Unlock()
 }
 
 // Option configures a [Graph] created by [New].

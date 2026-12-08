@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"os"
 	"path/filepath"
@@ -23,6 +24,18 @@ type graphStore struct {
 	graph   *graph.Graph[graphMetadata]
 	journal *graph.FileJournal[graphMetadata]
 	closed  bool
+
+	onCommit func(Commit)
+	// pending names the records the open transaction writes, for the commit
+	// hook. It is only touched with the graph's write lock held: set inside
+	// the transaction function, consumed and cleared by the hook.
+	pending pendingWrite
+}
+
+// pendingWrite is what the open transaction of a graphStore asked to write.
+type pendingWrite struct {
+	kinds map[string]ChangeKind
+	batch bool
 }
 
 var _ Store = (*graphStore)(nil)
@@ -33,9 +46,11 @@ var _ Store = (*graphStore)(nil)
 //
 // Errors:
 //   - Any error opening or replaying the journal.
-func openGraph(path string) (*graphStore, error) {
+func openGraph(path string, onCommit func(Commit)) (*graphStore, error) {
 	if path == "" {
-		return &graphStore{graph: graph.New[graphMetadata]()}, nil
+		s := &graphStore{graph: graph.New[graphMetadata](), onCommit: onCommit}
+		s.installHook()
+		return s, nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("store: create journal directory: %w", err)
@@ -48,14 +63,56 @@ func openGraph(path string) (*graphStore, error) {
 	if err := journal.Replay(g); err != nil {
 		return nil, errors.Join(err, g.Close(), journal.Close())
 	}
-	return &graphStore{graph: g, journal: journal}, nil
+	s := &graphStore{graph: g, journal: journal, onCommit: onCommit}
+	s.installHook() // after replay, so replayed commits are not reported
+	return s, nil
+}
+
+// installHook makes the graph report its commits to s.onCommit.
+func (s *graphStore) installHook() {
+	if s.onCommit != nil {
+		s.graph.SetCommitHook(s.commitHook)
+	}
+}
+
+// commitHook converts a graph commit to a [Commit]. It runs inside the
+// graph's Commit, with its write lock held.
+//
+// A removed key comes out as ChangeDelete unless the same commit changed it
+// (removed and re-added), in which case the node exists and is reported as
+// changed. A changed node gets the kind of the operation that named it, or
+// ChangeUpdate for a neighbor.
+func (s *graphStore) commitHook(c graph.Committed[graphMetadata]) {
+	p := s.pending
+	s.pending = pendingWrite{}
+
+	changed := make(map[string]bool, len(c.Changed))
+	for _, node := range c.Changed {
+		changed[node.Key()] = true
+	}
+	changes := make([]Change, 0, len(c.Removed)+len(c.Changed))
+	for _, key := range c.Removed {
+		if !changed[key] {
+			changes = append(changes, Change{Kind: ChangeDelete, ID: key})
+		}
+	}
+	for _, node := range c.Changed {
+		kind := p.kinds[node.Key()]
+		if kind == 0 || kind == ChangeDelete {
+			kind = ChangeUpdate
+		}
+		changes = append(changes, Change{Kind: kind, ID: node.Key(), Record: nodeRecord(node)})
+	}
+	if len(changes) > 0 {
+		s.onCommit(Commit{Changes: changes, Batch: p.batch})
+	}
 }
 
 func (s *graphStore) Engine() Engine { return EngineGraph }
 
 // Insert adds rec as a node. Every edge target must exist.
 func (s *graphStore) Insert(rec Record) error {
-	return s.write(rec, func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error {
+	return s.write(rec, ChangeInsert, func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error {
 		if exists {
 			return fmt.Errorf("%w: %s", ErrExists, rec.ID)
 		}
@@ -66,7 +123,7 @@ func (s *graphStore) Insert(rec Record) error {
 
 // Upsert adds rec as a node, or replaces the node with its ID.
 func (s *graphStore) Upsert(rec Record) error {
-	return s.write(rec, func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error {
+	return s.write(rec, ChangeUpsert, func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error {
 		var err error
 		if exists {
 			_, err = tx.Update(rec.ID, maps.Clone(rec.Metadata), rec.Directed, relations...)
@@ -79,7 +136,7 @@ func (s *graphStore) Upsert(rec Record) error {
 
 // Update replaces the metadata, direction and edges of the node with rec's ID.
 func (s *graphStore) Update(rec Record) error {
-	return s.write(rec, func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error {
+	return s.write(rec, ChangeUpdate, func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error {
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrNotFound, rec.ID)
 		}
@@ -90,7 +147,7 @@ func (s *graphStore) Update(rec Record) error {
 
 // write validates rec and runs op in one transaction with rec's edges
 // resolved to graph relations.
-func (s *graphStore) write(rec Record, op func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error) error {
+func (s *graphStore) write(rec Record, kind ChangeKind, op func(tx *graph.Tx[graphMetadata], exists bool, relations []map[string]any) error) error {
 	if rec.ID == "" {
 		return fmt.Errorf("%w: empty record ID", ErrInvalid)
 	}
@@ -104,6 +161,7 @@ func (s *graphStore) write(rec Record, op func(tx *graph.Tx[graphMetadata], exis
 		return ErrClosed
 	}
 	err := s.graph.Transaction(func(tx *graph.Tx[graphMetadata]) error {
+		s.pending = pendingWrite{kinds: map[string]ChangeKind{rec.ID: kind}}
 		relations, err := resolveEdges(tx, rec.Edges)
 		if err != nil {
 			return err
@@ -132,12 +190,10 @@ func resolveEdges(tx *graph.Tx[graphMetadata], edges []Edge) ([]map[string]any, 
 
 // Delete removes the node with id and every relation to or from it.
 func (s *graphStore) Delete(id string) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed {
-		return ErrClosed
-	}
-	return graphError(s.graph.Remove(id))
+	return s.transact(func(tx *graph.Tx[graphMetadata]) error {
+		s.pending = pendingWrite{kinds: map[string]ChangeKind{id: ChangeDelete}}
+		return tx.Remove(id)
+	})
 }
 
 // Get returns the node with id as a record.
@@ -152,6 +208,35 @@ func (s *graphStore) Get(id string) (Record, error) {
 		return Record{}, graphError(err)
 	}
 	return nodeRecord(node), nil
+}
+
+// List returns up to limit records with ID greater than after, in string
+// order.
+func (s *graphStore) List(after string, limit int) ([]Record, error) {
+	if err := checkListLimit(limit); err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	keys := func() (iter.Seq[string], error) {
+		return func(yield func(string) bool) {
+			for _, node := range s.graph.Nodes() {
+				if !yield(node.Key()) {
+					return
+				}
+			}
+		}, nil
+	}
+	return listRecords(keys, after, after != "", limit, func(id string) (Record, error) {
+		node, err := s.graph.FindByKey(id)
+		if err != nil {
+			return Record{}, graphError(err)
+		}
+		return nodeRecord(node), nil
+	})
 }
 
 // Search returns, in insertion order, up to q.K nodes whose metadata contains

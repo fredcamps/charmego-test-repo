@@ -220,7 +220,7 @@ func Replay[T any](r io.Reader, g *Graph[T]) error {
 		if err := json.Unmarshal(line, &ops); err != nil {
 			return fmt.Errorf("graph: decode journal record %d: %w", record, err)
 		}
-		err = g.run(nil, func(tx *Tx[T]) error {
+		err = g.run(nil, true, func(tx *Tx[T]) error {
 			for _, op := range ops {
 				if err := tx.apply(op); err != nil {
 					return err

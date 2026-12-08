@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fredcamps/charmego/internal/changefeed"
 	"github.com/fredcamps/charmego/internal/config"
 	"github.com/fredcamps/charmego/internal/fsutil"
 	"github.com/fredcamps/charmego/internal/store"
@@ -131,7 +132,8 @@ type Auth struct {
 	now      func() time.Time
 	// dummy is hashed for unknown users so Login takes the same time
 	// whether or not the user exists.
-	dummy passwordHash
+	dummy  passwordHash
+	broker *changefeed.Broker // guarded by mu; nil publishes nothing
 }
 
 // OpenAuth loads the users file at path. If it does not exist, it is created
@@ -171,6 +173,27 @@ func OpenAuth(path, adminPassword string) (*Auth, error) {
 		return nil, fmt.Errorf("%w: users file %s has no superuser", store.ErrInvalid, path)
 	}
 	return a, nil
+}
+
+// SetBroker makes a publish an access event for every user whose users or
+// grants change, once the change is saved.
+func (a *Auth) SetBroker(b *changefeed.Broker) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.broker = b
+}
+
+// publishAccess reports changed access of users to the broker, if any.
+func (a *Auth) publishAccess(users ...string) {
+	a.mu.RLock()
+	b := a.broker
+	a.mu.RUnlock()
+	if b == nil {
+		return
+	}
+	for _, u := range users {
+		b.PublishAccess(u)
+	}
 }
 
 // save writes the users file. The caller holds a.mu for writing.
@@ -332,13 +355,17 @@ func (a *Auth) CreateUser(name, password string, superuser bool) error {
 	if err != nil {
 		return err
 	}
-	return a.change(func() error {
+	err = a.change(func() error {
 		if a.users[name] != nil {
 			return fmt.Errorf("%w: user %q", store.ErrExists, name)
 		}
 		a.users[name] = &userEntry{Superuser: superuser, Password: hash}
 		return nil
 	})
+	if err == nil {
+		a.publishAccess(name)
+	}
+	return err
 }
 
 // DropUser removes a user and ends their sessions.
@@ -347,7 +374,7 @@ func (a *Auth) CreateUser(name, password string, superuser bool) error {
 //   - [store.ErrNotFound] if the user does not exist.
 //   - [ErrLastSuperuser] if the user is the only superuser.
 func (a *Auth) DropUser(name string) error {
-	return a.change(func() error {
+	err := a.change(func() error {
 		u := a.users[name]
 		if u == nil {
 			return fmt.Errorf("%w: user %q", store.ErrNotFound, name)
@@ -359,6 +386,10 @@ func (a *Auth) DropUser(name string) error {
 		a.endSessions(name, "")
 		return nil
 	})
+	if err == nil {
+		a.publishAccess(name)
+	}
+	return err
 }
 
 // superusers counts the superusers. The caller holds a.mu.
@@ -422,7 +453,7 @@ func (a *Auth) Grant(user, db string, p Privilege) error {
 	if !p.Valid() {
 		return fmt.Errorf("%w: unknown privilege %d", store.ErrInvalid, p)
 	}
-	return a.change(func() error {
+	err := a.change(func() error {
 		u := a.users[user]
 		if u == nil {
 			return fmt.Errorf("%w: user %q", store.ErrNotFound, user)
@@ -433,6 +464,10 @@ func (a *Auth) Grant(user, db string, p Privilege) error {
 		u.Grants[db] = p
 		return nil
 	})
+	if err == nil {
+		a.publishAccess(user)
+	}
+	return err
 }
 
 // Revoke removes user's grant on db.
@@ -444,7 +479,7 @@ func (a *Auth) Revoke(user, db string) error {
 	if err := validateGrantTarget(db); err != nil {
 		return err
 	}
-	return a.change(func() error {
+	err := a.change(func() error {
 		u := a.users[user]
 		if u == nil {
 			return fmt.Errorf("%w: user %q", store.ErrNotFound, user)
@@ -455,6 +490,10 @@ func (a *Auth) Revoke(user, db string) error {
 		delete(u.Grants, db)
 		return nil
 	})
+	if err == nil {
+		a.publishAccess(user)
+	}
+	return err
 }
 
 // RevokeDatabase removes every grant on db, so a database created later
@@ -474,13 +513,16 @@ func (a *Auth) RevokeDatabase(db string) (map[string]Privilege, error) {
 	if err != nil {
 		return nil, err
 	}
+	a.publishAccess(slices.Sorted(maps.Keys(removed))...)
 	return removed, nil
 }
 
 // RestoreGrants gives back grants removed by [Auth.RevokeDatabase], to users
 // that still exist and have no newer grant on db.
 func (a *Auth) RestoreGrants(db string, grants map[string]Privilege) error {
-	return a.change(func() error {
+	var restored []string
+	err := a.change(func() error {
+		restored = restored[:0]
 		for name, p := range grants {
 			u := a.users[name]
 			if u == nil {
@@ -493,9 +535,53 @@ func (a *Auth) RestoreGrants(db string, grants map[string]Privilege) error {
 				u.Grants = map[string]Privilege{}
 			}
 			u.Grants[db] = p
+			restored = append(restored, name)
 		}
 		return nil
 	})
+	if err == nil {
+		slices.Sort(restored)
+		a.publishAccess(restored...)
+	}
+	return err
+}
+
+// CopyGrants gives every user holding a grant on from the same grant on to,
+// overwriting any grant the user already has on to. Grants on
+// [AllDatabases] are never touched. It returns the users given a grant on
+// to, sorted.
+//
+// Errors:
+//   - [store.ErrInvalid] if from or to is [AllDatabases] or an invalid
+//     database name.
+func (a *Auth) CopyGrants(from, to string) ([]string, error) {
+	for _, db := range []string{from, to} {
+		if db == AllDatabases {
+			return nil, fmt.Errorf("%w: %q is not a database name", store.ErrInvalid, db)
+		}
+		if err := validateGrantTarget(db); err != nil {
+			return nil, err
+		}
+	}
+	var copied []string
+	err := a.change(func() error {
+		copied = copied[:0]
+		for name, u := range a.users {
+			p, ok := u.Grants[from]
+			if !ok {
+				continue
+			}
+			u.Grants[to] = p
+			copied = append(copied, name)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(copied)
+	a.publishAccess(copied...)
+	return copied, nil
 }
 
 func validateGrantTarget(db string) error {

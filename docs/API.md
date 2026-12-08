@@ -13,6 +13,7 @@ this document explains it with examples.
 - [DataService (DML)](#dataservice-dml): writing records, atomic batches
 - [QueryService (DQL)](#queryservice-dql): reading, searching, graph analytics
 - [ControlService (DCL)](#controlservice-dcl): users and grants
+- [MonitorService](#monitorservice): health, statistics and live changes
 - [Error codes](#error-codes)
 - [Using the API from Go](#using-the-api-from-go)
 
@@ -51,7 +52,8 @@ Every later example assumes `P`, `ADDR` and `H` are set. In bash, use
 
 ## Rules shared by every call
 
-- **Authentication.** Every call except `AuthService/Login` must carry the
+- **Authentication.** Every call except `AuthService/Login` and
+  `MonitorService/Health` must carry the
   metadata header `authorization: Bearer <token>`. A missing, unknown or
   expired token fails with `UNAUTHENTICATED`.
 - **Authorization.** Each call needs a privilege (listed with each RPC). A
@@ -84,8 +86,8 @@ Every later example assumes `P`, `ADDR` and `H` are set. In bash, use
 `max_databases` (default 100) exist.
 
 **Store.** A named collection of records inside a database, with one engine.
-The engine, schema, vector dimension and metric are fixed when the store is
-created.
+The engine, vector dimension and metric are fixed when the store is created;
+the schema can be changed later with `AlterStoreSchema`.
 
 | Engine | Kind | Durable | Search | Analytics |
 |---|---|---|---|---|
@@ -149,7 +151,7 @@ ones below it:
 |---|---|
 | `PRIVILEGE_READ` | QueryService, `ListStores`, `DescribeStore`, seeing the database in `ListDatabases` |
 | `PRIVILEGE_WRITE` | READ plus DataService |
-| `PRIVILEGE_ADMIN` | WRITE plus `CreateStore` and `DropStore` |
+| `PRIVILEGE_ADMIN` | WRITE plus `CreateStore`, `DropStore` and `AlterStoreSchema` |
 
 **Superusers** hold every privilege on every database and are the only users
 who can create or drop databases and manage users and grants.
@@ -224,6 +226,39 @@ database.
 grpcurl $P $H -d '{"name":"shop"}' $ADDR charmego.v1.DefinitionService/DropDatabase
 ```
 
+### RenameDatabase
+
+Renames a database. Its stores, data and schemas move with it, and so do the
+grants: users who could use `name` can use `new_name`, and lose `name`. Grants
+on `"*"` are not touched. The server first records the rename in the catalog,
+then renames the database, then copies the grants to `new_name` and revokes
+them from `name`. A rename that fails midway can only lose access, never grant
+it: a rename that did not take effect touches no grants, and a grant move that
+fails is finished by the next rename or drop, or when the server next starts.
+Once the database is renamed the call succeeds, even if a store failed to
+reopen (it is logged, and reopened when the server next starts).
+
+Stores that keep files on disk (journaled `graph` and `graph-olap`, `diskann`)
+are closed and reopened under the new name: calls running on them at that
+moment may fail with `NOT_FOUND` or `UNAVAILABLE`. Calls on in-memory stores
+(`hnsw`, `graph` without journal) succeed and their writes are kept. Any later
+call that uses the old name fails with `NOT_FOUND`. Watchers of the old name
+get `DATABASE_RENAMED`, then the stream ends.
+
+| Request field | Type | |
+|---|---|---|
+| `name` | string | Required |
+| `new_name` | string | Required |
+
+Needs: superuser. Errors: `INVALID_ARGUMENT` (invalid name, or `new_name`
+equal to `name`); `NOT_FOUND` (`name` is missing); `ALREADY_EXISTS`
+(`new_name` is taken); `FAILED_PRECONDITION` for the default database;
+`UNAVAILABLE` while the server stops.
+
+```zsh
+grpcurl $P $H -d '{"name":"shop","new_name":"store2"}' $ADDR charmego.v1.DefinitionService/RenameDatabase
+```
+
 ### ListDatabases
 
 Lists, sorted, the databases the caller has any grant on (superusers see all).
@@ -245,7 +280,7 @@ grpcurl $P $H $ADDR charmego.v1.DefinitionService/ListDatabases
 | `engine` | Engine | Optional; unset means the `default_engine` setting (`graph`) |
 | `vector_dimension` | uint32 | Vector engines only; 0 means the `vector_dimension` setting (768) |
 | `vector_metric` | `METRIC_L2`, `METRIC_COSINE`, `METRIC_INNER_PRODUCT` | Vector engines only; unset means the `vector_metric` setting (cosine) |
-| `schema` | Schema | Optional |
+| `schema` | Schema | Optional; change it later with `AlterStoreSchema` |
 
 Response: `store` (StoreInfo: `name`, `engine`, `vector_dimension`,
 `vector_metric`, `schema`).
@@ -276,6 +311,43 @@ grpcurl $P $H -d '{
   "vector_dimension": 3,
   "vector_metric": "METRIC_COSINE"
 }' $ADDR charmego.v1.DefinitionService/CreateStore
+```
+
+### AlterStoreSchema
+
+Replaces a store's schema, or removes it. Every record already in the store
+must satisfy the new schema; if any do not, nothing changes and the call
+fails with `INVALID_ARGUMENT`, naming up to 5 of the violating records.
+Writes to the store during the call either commit before the check (and are
+checked) or are rejected by the new schema. Sending the store's current
+schema, or no schema to a store that has none, changes nothing and publishes
+no event.
+
+| Request field | Type | |
+|---|---|---|
+| `store` | `{database, store}` | Required |
+| `schema` | Schema | Optional; unset removes the schema |
+
+Response: `store` (StoreInfo, as in `CreateStore`).
+
+Needs: ADMIN on the database. Errors: `NOT_FOUND` for a missing database or
+store (including one dropped during the call); `INVALID_ARGUMENT` for a bad
+schema, an edge rule on a vector store, or records that violate the new
+schema. Watchers of the store receive `CATALOG_KIND_STORE_ALTERED` once the
+new schema is in effect, so a `DescribeStore` made on the event returns it.
+In the rare case where the catalog is saved but the store's schema file
+cannot be written, the change still takes effect and is published, and the
+call fails with `INTERNAL`; the next server start rewrites the file.
+
+```zsh
+grpcurl $P $H -d '{
+  "store": {"database":"shop","store":"products"},
+  "schema": {"fields": {"name": {"type":"FIELD_TYPE_STRING","required":true}}}
+}' $ADDR charmego.v1.DefinitionService/AlterStoreSchema
+
+# remove the schema
+grpcurl $P $H -d '{"store":{"database":"shop","store":"products"}}' \
+  $ADDR charmego.v1.DefinitionService/AlterStoreSchema
 ```
 
 ### DropStore
@@ -534,6 +606,30 @@ grpcurl $P $H -d '{"store":{"database":"shop","store":"products"}}' \
   $ADDR charmego.v1.QueryService/Count
 ```
 
+### List
+
+One page of records in ID order: string order for graph stores, numeric
+order for vector stores.
+
+| Request field | Type | |
+|---|---|---|
+| `store` | `{database, store}` | Required |
+| `page_size` | uint32 | 1 to 1000; 0 means 100 |
+| `page_token` | string | Empty for the first page, else the previous response's `next_page_token` |
+
+Response: `records` and `next_page_token`, empty on the last page. The token
+is opaque; it remembers the last ID returned, so records inserted or deleted
+between pages never cause duplicates, and paging always ends. Errors:
+`INVALID_ARGUMENT` for a bad `page_size` or a malformed `page_token`.
+
+```zsh
+grpcurl $P $H -d '{"store":{"database":"shop","store":"products"},"page_size":50}' \
+  $ADDR charmego.v1.QueryService/List
+# next page
+grpcurl $P $H -d '{"store":{"database":"shop","store":"products"},"page_size":50,"page_token":"<next_page_token>"}' \
+  $ADDR charmego.v1.QueryService/List
+```
+
 ### Graph analytics
 
 The RPCs below need an `ENGINE_GRAPH_OLAP` store (other engines fail with
@@ -753,6 +849,105 @@ grpcurl $P $H -d '{"username":"bob","database":"shop"}' \
   $ADDR charmego.v1.ControlService/Revoke
 ```
 
+## MonitorService
+
+### Health
+
+Needs no token. Response: `status` (`SERVING_STATUS_SERVING`, or
+`SERVING_STATUS_NOT_SERVING` once a graceful stop has begun), `version` (the
+server's module version, `devel` for a development build) and
+`uptime_seconds`.
+
+```zsh
+grpcurl $P $ADDR charmego.v1.MonitorService/Health
+```
+
+### Stats
+
+Needs the superuser.
+
+| Response field | |
+|---|---|
+| `uptime_seconds` | Seconds since the server started |
+| `open_connections`, `max_connections` | Client connections open now, and the `max_connections` setting |
+| `rpcs_in_flight` | Unary calls running now |
+| `methods` | Per method (e.g. `/charmego.v1.QueryService/Search`), sorted by name: `calls` and `errors` (status not OK) since start; `calls_last_minute`, `mean_ms_last_minute` and `p99_ms_last_minute` over the last 60 seconds |
+| `runtime` | `goroutines`, `heap_in_use_bytes`, `sys_bytes`, `gc_count` |
+| `databases` | Per database, sorted by name: `stores` and `records` |
+| `watch_streams` | Open `Watch` streams |
+
+Only unary calls are counted in `methods`. The p99 is the upper bound of the
+latency bucket holding the 99th percentile; the bounds, in milliseconds, are
+0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000 and
+infinity (a p99 above 5 s is reported as `Infinity`). It is 0 when the method
+had no call in the last minute.
+
+```zsh
+grpcurl $P $H $ADDR charmego.v1.MonitorService/Stats
+```
+
+### Watch
+
+A server stream of committed changes.
+
+| Request field | Type | |
+|---|---|---|
+| `database` | string | A database (needs READ on it), or empty for the catalog feed (any valid session) |
+| `stores` | string list | Only these stores of the database; empty means all. Must be empty for the catalog feed |
+
+The first message is `ready`: every change committed after it is delivered.
+Load the current state (with `List`) after `ready`, then apply the changes.
+Each later message has one of:
+
+- `change`: `store`, `kind`, `id`, `record` (the record after the write;
+  unset for `CHANGE_KIND_DELETE`), `batch_id` (shared by the changes of one
+  `Batch`, else 0) and `time_unix_ms`. Kinds: `CHANGE_KIND_INSERT`,
+  `CHANGE_KIND_UPSERT`, `CHANGE_KIND_UPDATE`, `CHANGE_KIND_DELETE`. In graph
+  stores, a write that changes the stored edges of other records (an
+  undirected edge is mirrored on its target; deleting a node removes the
+  edges pointing to it) also reports each of those records as
+  `CHANGE_KIND_UPDATE`.
+- `catalog`: `kind`, `database`, `store`, `new_name`, `time_unix_ms`. A database watch
+  receives `CATALOG_KIND_STORE_CREATED`, `CATALOG_KIND_STORE_ALTERED` (a
+  store's schema changed) and `CATALOG_KIND_STORE_DROPPED` for its stores (the stream continues) and `CATALOG_KIND_DATABASE_DROPPED` for
+  itself, or `CATALOG_KIND_DATABASE_RENAMED` (`database` is the old name,
+  `new_name` the new one) when it is renamed. The catalog feed receives
+  `CATALOG_KIND_DATABASE_CREATED`, `CATALOG_KIND_DATABASE_DROPPED` and
+  `CATALOG_KIND_DATABASE_RENAMED` (the caller must be able to read the old
+  or the new name: the grants move while the event is sent) for the databases the caller may read when
+  the event is sent (superusers: all), and `CATALOG_KIND_ACCESS_CHANGED`
+  when the caller's own grants change: reload what you may see. Because a
+  database's grants are removed before it is dropped, only superusers and
+  users with a `"*"` grant see its `DATABASE_DROPPED` on the catalog feed;
+  the others get `ACCESS_CHANGED`.
+
+`sequence` is reserved and always 0. Changes of one store arrive in commit
+order; there is no resume, so after the stream ends, reload and watch again.
+
+The stream ends with:
+
+| Code | When |
+|---|---|
+| `PERMISSION_DENIED` | No READ on the database at the start, or the grant was revoked (re-checked every 5 seconds) |
+| `UNAUTHENTICATED` | The session ended (logout, password change, user dropped or expired; re-checked every 5 seconds) |
+| `NOT_FOUND` | The database is missing, or was dropped or renamed: the stream sends `DATABASE_DROPPED` or `DATABASE_RENAMED`, then ends |
+| `RESOURCE_EXHAUSTED` | The client fell behind: more than 1024 events were waiting for it. Reload and watch again |
+| `UNAVAILABLE` | The server is stopping. A stream blocked sending to a client that does not read cannot see the stop; `GracefulStop` then finishes only when `Stop` is called, for example after the caller's grace period |
+| `UNIMPLEMENTED` | The server runs without a change feed |
+
+The 1024-event limit applies per commit too: one commit that touches more
+than 1024 records (for example a `Batch` of 1000 graph inserts with undirected edges, or deleting a graph
+node with more than 1023 neighbors, each reported as an `UPDATE`) makes every
+subscriber of that store fall behind at once, so all of them end with
+`RESOURCE_EXHAUSTED` and must reload.
+
+```zsh
+grpcurl $P $H -d '{"database":"shop","stores":["products"]}' \
+  $ADDR charmego.v1.MonitorService/Watch
+# catalog feed
+grpcurl $P $H -d '{}' $ADDR charmego.v1.MonitorService/Watch
+```
+
 ---
 
 ## Error codes
@@ -766,7 +961,7 @@ grpcurl $P $H -d '{"username":"bob","database":"shop"}' \
 | `ALREADY_EXISTS` | Duplicate database, store, record id or user |
 | `ABORTED` | A `Batch` check did not hold: the record changed since it was read. Read again and retry |
 | `FAILED_PRECONDITION` | The store's engine cannot do this (e.g. analytics on a non-OLAP store, edges in a vector store); negative weight in a shortest path; dropping the default database or the last superuser |
-| `RESOURCE_EXHAUSTED` | The request is larger than `max_receive_message_length` |
+| `RESOURCE_EXHAUSTED` | The request is larger than `max_receive_message_length`; a `Watch` client fell more than 1024 events behind |
 | `UNAVAILABLE` | The server or store is shutting down |
 | `INTERNAL` | An unexpected server error; details are in the server log only |
 

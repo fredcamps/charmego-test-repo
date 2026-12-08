@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fredcamps/charmego/internal/vector"
@@ -418,4 +419,229 @@ func TestSchema_diskannStoredDataChecked(t *testing.T) {
 	cfg.Schema = &Schema{Fields: map[string]Field{"n": {Type: TypeInt}}}
 	_, err = Open(cfg)
 	mustErrContaining(t, err, ErrInvalid, `record "1"`)
+}
+
+// nameSchema requires a string field "name".
+func nameSchema() *Schema {
+	return &Schema{Fields: map[string]Field{"name": {Type: TypeString, Required: true}}}
+}
+
+func mustSameSchema(t *testing.T, got, want *Schema) {
+	t.Helper()
+	if (got == nil) != (want == nil) || (got != nil && string(got.encode()) != string(want.encode())) {
+		t.Fatalf("schema = %+v, want %+v", got, want)
+	}
+}
+
+func TestSetSchema_addReplaceRemove(t *testing.T) {
+	for _, cfg := range engines(t) {
+		t.Run(cfg.Name, func(t *testing.T) {
+			s := openStore(t, cfg)
+			e := cfg.Engine
+			mustOK(t, s.Insert(record(e, "1", 1, map[string]string{"name": "a"})))
+
+			mustOK(t, SetSchema(s, nameSchema(), nil))
+			mustSameSchema(t, SchemaOf(s), nameSchema())
+			mustErrContaining(t, s.Insert(record(e, "2", 2, nil)), ErrInvalid, "required")
+
+			replaced := &Schema{Fields: map[string]Field{"name": {Type: TypeString}}, AllowUnknown: true}
+			mustOK(t, SetSchema(s, replaced, nil))
+			mustSameSchema(t, SchemaOf(s), replaced)
+			mustOK(t, s.Insert(record(e, "2", 2, map[string]string{"x": "1"})))
+
+			mustOK(t, SetSchema(s, nil, nil))
+			if SchemaOf(s) != nil {
+				t.Fatalf("SchemaOf = %+v after removal", SchemaOf(s))
+			}
+			mustOK(t, s.Insert(record(e, "3", 3, nil)))
+			_, isAnalytical := s.(Analytical)
+			if isAnalytical != (e == EngineGraphOLAP) {
+				t.Fatalf("Analytical = %v for %s", isAnalytical, e)
+			}
+		})
+	}
+}
+
+func TestSetSchema_violationsChangeNothing(t *testing.T) {
+	s := openStore(t, Config{Engine: EngineGraph, Schema: &Schema{AllowUnknown: true}})
+	for i := range 7 {
+		mustOK(t, s.Insert(Record{ID: fmt.Sprint(i), Metadata: map[string]string{"other": "x"}}))
+	}
+	called := false
+	err := SetSchema(s, nameSchema(), func() error { called = true; return nil })
+	mustErr(t, err, ErrInvalid)
+	if n := strings.Count(err.Error(), `record "`); n != maxReportedViolations {
+		t.Fatalf("error names %d records, want %d: %v", n, maxReportedViolations, err)
+	}
+	if called {
+		t.Fatal("commit called despite violations")
+	}
+	mustSameSchema(t, SchemaOf(s), &Schema{AllowUnknown: true})
+}
+
+func TestSetSchema_commitOrderAndFailure(t *testing.T) {
+	journal := filepath.Join(t.TempDir(), "g.journal")
+	schemaFile := journal + ".schema.json"
+	old := &Schema{AllowUnknown: true}
+	s := openStore(t, Config{Engine: EngineGraph, Path: journal, Schema: old})
+	mustOK(t, s.Insert(Record{ID: "1", Metadata: map[string]string{"name": "a"}}))
+	readFile := func() string {
+		t.Helper()
+		data, err := os.ReadFile(schemaFile)
+		mustOK(t, err)
+		return string(data)
+	}
+
+	errBoom := errors.New("boom")
+	if err := SetSchema(s, nameSchema(), func() error { return errBoom }); err != errBoom {
+		t.Fatalf("err = %v, want %v", err, errBoom)
+	}
+	if readFile() != string(old.encode()) {
+		t.Fatalf("schema file changed after failed commit: %s", readFile())
+	}
+	mustSameSchema(t, SchemaOf(s), old)
+
+	var seen string
+	mustOK(t, SetSchema(s, nameSchema(), func() error { seen = readFile(); return nil }))
+	if seen != string(old.encode()) {
+		t.Fatalf("commit saw schema file %q, want the old one", seen)
+	}
+	if readFile() != string(nameSchema().encode()) {
+		t.Fatalf("schema file = %s, want the new schema", readFile())
+	}
+
+	mustOK(t, SetSchema(s, nil, nil))
+	if _, err := os.Stat(schemaFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("schema file still there after removal: %v", err)
+	}
+}
+
+func TestSetSchema_removalDeletesFileBeforeCommit(t *testing.T) {
+	journal := filepath.Join(t.TempDir(), "g.journal")
+	schemaFile := journal + ".schema.json"
+	old := &Schema{AllowUnknown: true}
+	s := openStore(t, Config{Engine: EngineGraph, Path: journal, Schema: old})
+
+	var gone bool
+	mustOK(t, SetSchema(s, nil, func() error {
+		_, err := os.Stat(schemaFile)
+		gone = errors.Is(err, os.ErrNotExist)
+		return nil
+	}))
+	if !gone {
+		t.Fatal("commit ran while the schema file still existed")
+	}
+	if SchemaOf(s) != nil {
+		t.Fatalf("schema = %+v, want none", SchemaOf(s))
+	}
+
+	// A failing commit leaves the in-memory schema alone.
+	s2 := openStore(t, Config{Engine: EngineGraph, Path: filepath.Join(t.TempDir(), "h.journal"), Schema: old})
+	errBoom := errors.New("boom")
+	if err := SetSchema(s2, nil, func() error { return errBoom }); err != errBoom {
+		t.Fatalf("err = %v, want %v", err, errBoom)
+	}
+	mustSameSchema(t, SchemaOf(s2), old)
+}
+
+// Once commit succeeded the caller's record holds the new schema, so a
+// failure to write the schema file still swaps it in and returns the error.
+func TestSetSchema_fileWriteFailsAfterCommit(t *testing.T) {
+	dir := t.TempDir()
+	journal := filepath.Join(dir, "g.journal")
+	schemaFile := journal + ".schema.json"
+	s := openStore(t, Config{Engine: EngineGraph, Path: journal})
+	mustOK(t, s.Insert(Record{ID: "1", Metadata: map[string]string{"name": "a"}}))
+	// A non-empty directory at the schema path makes the rename fail.
+	mustOK(t, os.MkdirAll(filepath.Join(schemaFile, "block"), 0o700))
+
+	committed := false
+	err := SetSchema(s, nameSchema(), func() error { committed = true; return nil })
+	if err == nil || !strings.Contains(err.Error(), "store: write schema") {
+		t.Fatalf("err = %v, want a schema write error", err)
+	}
+	if !committed {
+		t.Fatal("commit not called")
+	}
+	mustSameSchema(t, SchemaOf(s), nameSchema())
+	mustErrContaining(t, s.Insert(Record{ID: "2"}), ErrInvalid, "required")
+	mustOK(t, s.Close())
+
+	// The next open, given the catalog's schema, rewrites the file.
+	mustOK(t, os.RemoveAll(schemaFile))
+	s = openStore(t, Config{Engine: EngineGraph, Path: journal, Schema: nameSchema()})
+	mustSameSchema(t, SchemaOf(s), nameSchema())
+	data, err := os.ReadFile(schemaFile)
+	mustOK(t, err)
+	if string(data) != string(nameSchema().encode()) {
+		t.Fatalf("schema file = %s, want the new schema", data)
+	}
+}
+
+func TestSetSchema_noOp(t *testing.T) {
+	commit := func() error { t.Fatal("commit called for a no-op change"); return nil }
+	plain := openStore(t, Config{Engine: EngineGraph})
+	mustOK(t, SetSchema(plain, nil, commit))
+	s := openStore(t, Config{Engine: EngineGraph, Schema: citySchema()})
+	mustOK(t, SetSchema(s, citySchema(), commit))
+	mustSameSchema(t, SchemaOf(s), citySchema())
+}
+
+func TestSetSchema_edgeRuleOnVectorStore(t *testing.T) {
+	s := openStore(t, Config{Engine: EngineHNSW, Vector: vector.Options{Dim: 2}})
+	mustErrContaining(t, SetSchema(s, &Schema{Edges: &EdgeRule{}}, nil), ErrInvalid, "need a graph engine")
+	mustErr(t, SetSchema(s, &Schema{Fields: map[string]Field{"x": {Type: "nope"}}}, nil), ErrInvalid)
+	if SchemaOf(s) != nil {
+		t.Fatalf("SchemaOf = %+v", SchemaOf(s))
+	}
+}
+
+func TestSetSchema_closedAndForeign(t *testing.T) {
+	s, err := Open(Config{Engine: EngineGraph})
+	mustOK(t, err)
+	mustOK(t, s.Close())
+	mustErr(t, SetSchema(s, nameSchema(), nil), ErrClosed)
+	mustErr(t, SetSchema(s, nil, nil), ErrClosed)
+	mustErr(t, SetSchema(s.(*schemaStore).Store, nameSchema(), nil), ErrInvalid)
+}
+
+func TestSetSchema_racingWrite(t *testing.T) {
+	s := openStore(t, Config{Engine: EngineGraph})
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range 200 {
+		wg.Go(func() {
+			<-start
+			_ = s.Insert(Record{ID: fmt.Sprint(i)})
+		})
+	}
+	var setErr error
+	wg.Go(func() {
+		<-start
+		setErr = SetSchema(s, nameSchema(), nil)
+	})
+	close(start)
+	wg.Wait()
+
+	if setErr != nil {
+		mustErr(t, setErr, ErrInvalid)
+		return
+	}
+	mustOK(t, s.(recordScanner).scanRecords(func(rec Record) error {
+		if _, ok := rec.Metadata["name"]; !ok {
+			t.Errorf("record %q without name stored under the new schema", rec.ID)
+		}
+		return nil
+	}))
+}
+
+func TestSetSchema_reopenUsesNewSchema(t *testing.T) {
+	cfg := Config{Engine: EngineGraph, Path: filepath.Join(t.TempDir(), "g.journal")}
+	s, err := Open(cfg)
+	mustOK(t, err)
+	mustOK(t, SetSchema(s, nameSchema(), nil))
+	mustOK(t, s.Close())
+
+	s = openStore(t, cfg)
+	mustSameSchema(t, SchemaOf(s), nameSchema())
 }

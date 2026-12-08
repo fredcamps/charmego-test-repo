@@ -115,6 +115,14 @@ type Hit struct {
 //   - Upsert inserts or replaces a record.
 //   - Delete removes a record and fails with [ErrNotFound] if it is missing.
 //   - Get returns a copy of a record, or fails with [ErrNotFound].
+//   - List returns a page of records in ID order: those with an ID strictly
+//     greater than after (all if after is empty), at most limit of them
+//     (1-1000, else [ErrInvalid]). Graph engines order IDs bytewise as
+//     strings; vector engines numerically, and there after must be empty or
+//     a base-10 uint64. Records are copies, as Get returns them. Paging
+//     with the last ID as the next after never repeats a record, and
+//     returns every record present throughout; a page shorter than limit
+//     is the last.
 //   - Search returns hits for q, best first; no match is an empty result,
 //     not an error.
 //   - Apply runs a batch of operations atomically: all of them or none.
@@ -133,9 +141,37 @@ type Store interface {
 	Delete(id string) error
 	Apply(ops []Op) error
 	Get(id string) (Record, error)
+	List(after string, limit int) ([]Record, error)
 	Search(q Query) ([]Hit, error)
 	Len() int
 	Close() error
+}
+
+// ChangeKind is the kind of one [Change].
+type ChangeKind int
+
+// The kinds of change. A record named by a write has the kind of that write;
+// a graph neighbor whose stored edges changed is reported as ChangeUpdate.
+const (
+	ChangeInsert ChangeKind = iota + 1
+	ChangeUpsert
+	ChangeUpdate
+	ChangeDelete
+)
+
+// Change is one record changed by a commit. Record is the state after the
+// write (zero for ChangeDelete, whose ID is in ID).
+type Change struct {
+	Kind   ChangeKind
+	ID     string
+	Record Record
+}
+
+// Commit is one committed write: a single Insert/Upsert/Update/Delete or one
+// Apply. Batch is true for Apply.
+type Commit struct {
+	Changes []Change
+	Batch   bool
 }
 
 // Config selects and configures the engine of a store.
@@ -161,6 +197,14 @@ type Config struct {
 	// record satisfies it, and then replaces it. To relax a stored schema,
 	// pass a looser one, such as &Schema{AllowUnknown: true}.
 	Schema *Schema
+	// OnCommit, if set, is called once per committed write, in commit order,
+	// after the write is durable and before the write method returns, under
+	// the engine's write lock. It must not call the store. Failed and rolled
+	// back writes, and the replay of a journal on open, do not call it.
+	// Close waits for an OnCommit call in progress, and none starts after
+	// Close returns, so a caller may publish a "closed" notice after Close
+	// knowing no commit follows it.
+	OnCommit func(Commit)
 }
 
 // Open creates or opens the store described by cfg.
@@ -184,10 +228,7 @@ func Open(cfg Config) (Store, error) {
 	if err != nil {
 		return nil, errors.Join(err, inner.Close())
 	}
-	if schema == nil {
-		return inner, nil
-	}
-	return withSchema(inner, schema), nil
+	return withSchema(inner, schema, cfg), nil
 }
 
 // openEngine opens the engine of cfg, without its schema.
@@ -198,19 +239,19 @@ func openEngine(cfg Config) (Store, error) {
 			return nil, fmt.Errorf("%w: %s engine takes no vector options", ErrInvalid, cfg.Engine)
 		}
 		if cfg.Engine == EngineGraphOLAP {
-			return openOLAP(cfg.Path)
+			return openOLAP(cfg.Path, cfg.OnCommit)
 		}
-		return openGraph(cfg.Path)
+		return openGraph(cfg.Path, cfg.OnCommit)
 	case EngineHNSW:
 		if cfg.Path != "" {
 			return nil, fmt.Errorf("%w: hnsw engine is in memory only; use %q for a path", ErrInvalid, EngineDiskANN)
 		}
-		return openHNSW(cfg.Vector)
+		return openHNSW(cfg.Vector, cfg.OnCommit)
 	case EngineDiskANN:
 		if cfg.Path == "" {
 			return nil, fmt.Errorf("%w: diskann engine requires a directory path", ErrInvalid)
 		}
-		return openDiskANN(cfg.Path, cfg.Vector)
+		return openDiskANN(cfg.Path, cfg.Vector, cfg.OnCommit)
 	default:
 		return nil, fmt.Errorf("%w: unknown engine %q", ErrInvalid, cfg.Engine)
 	}

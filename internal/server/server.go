@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/fredcamps/charmego/internal/catalog"
+	"github.com/fredcamps/charmego/internal/changefeed"
 	"github.com/fredcamps/charmego/internal/config"
 	"github.com/fredcamps/charmego/internal/graph"
 	"github.com/fredcamps/charmego/internal/olap"
@@ -26,14 +28,17 @@ import (
 // Server serves the CharmeGo protocol (proto/charmego/v1) over gRPC.
 //
 // Specification:
-//   - Every RPC except AuthService.Login needs a session token in the
-//     "authorization: Bearer <token>" metadata header.
+//   - Every RPC except AuthService.Login and MonitorService.Health needs a
+//     session token in the "authorization: Bearer <token>" metadata header.
 //   - Requests are validated before anything runs (see validate.go); errors
 //     are reported with the status codes listed in the proto file. Internal
 //     errors are logged and reported without details.
 //   - Settings enforced: max_connections (accepted connections beyond it wait
 //     for a slot), max_receive_message_length, number_of_workers and
 //     slow_query_logging.
+//   - Unary calls are counted per method for MonitorService.Stats; Watch
+//     streams changes from the broker given with [WithBroker] (see
+//     monitor.go).
 //
 // Concurrency: all methods are safe for concurrent use.
 type Server struct {
@@ -43,28 +48,68 @@ type Server struct {
 	log      *slog.Logger
 	grpc     *grpc.Server
 	// grantMu is held for writing while a database and its grants are
-	// dropped, and for reading by Grant and Revoke, so no grant can be
-	// added between the two steps.
+	// dropped, renamed or created, and for reading by Grant and Revoke, so no
+	// grant can be added between the steps, and no database is created while
+	// a rename moves grants.
 	grantMu sync.RWMutex
+
+	// Monitoring (monitor.go).
+	broker       *changefeed.Broker // nil: Watch is UNIMPLEMENTED
+	started      time.Time
+	version      string
+	stats        callStats
+	watchStreams atomic.Int32
+	// watchRecheck is how often Watch re-checks the session and the READ
+	// grant. Tests shorten it before serving.
+	watchRecheck time.Duration
+	// stopping is closed when a stop begins; it ends Watch streams.
+	stopping chan struct{}
+	stopOnce sync.Once
+	lisMu    sync.Mutex
+	lis      []*limitedListener // listeners being served
+}
+
+// defaultWatchRecheck is the Watch re-check interval.
+const defaultWatchRecheck = 5 * time.Second
+
+// Option configures a [Server].
+type Option func(*Server)
+
+// WithBroker makes Watch stream the events of b. Without it Watch fails
+// with UNIMPLEMENTED.
+func WithBroker(b *changefeed.Broker) Option {
+	return func(s *Server) { s.broker = b }
 }
 
 // New returns a server for cat and auth; it serves nothing until [Server.Serve].
 // A nil log discards log output.
-func New(settings config.Settings, cat *catalog.Catalog, auth *Auth, log *slog.Logger) *Server {
+func New(settings config.Settings, cat *catalog.Catalog, auth *Auth, log *slog.Logger, opts ...Option) *Server {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	s := &Server{settings: settings, catalog: cat, auth: auth, log: log}
+	s := &Server{
+		settings: settings, catalog: cat, auth: auth, log: log,
+		started: time.Now(), version: buildVersion(),
+		watchRecheck: defaultWatchRecheck, stopping: make(chan struct{}),
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
 	s.grpc = grpc.NewServer(
 		grpc.MaxRecvMsgSize(int(settings.MaxReceiveMessageLength)),
 		grpc.NumStreamWorkers(uint32(settings.WorkerCount())),
-		grpc.ChainUnaryInterceptor(s.recoverPanics, s.authenticate, s.logCalls),
+		grpc.ChainUnaryInterceptor(s.recoverPanics, s.recordStats, s.authenticate, s.logCalls),
+		grpc.ChainStreamInterceptor(s.recoverStreamPanics, s.authenticateStream),
 	)
 	pb.RegisterAuthServiceServer(s.grpc, authService{Server: s})
 	pb.RegisterDefinitionServiceServer(s.grpc, definitionService{Server: s})
 	pb.RegisterDataServiceServer(s.grpc, dataService{Server: s})
 	pb.RegisterQueryServiceServer(s.grpc, queryService{Server: s})
 	pb.RegisterControlServiceServer(s.grpc, controlService{Server: s})
+	pb.RegisterMonitorServiceServer(s.grpc, monitorService{Server: s})
+	if cat != nil && auth != nil { // tests build a bare Server
+		s.finishRenames()
+	}
 	return s
 }
 
@@ -72,28 +117,86 @@ func New(settings config.Settings, cat *catalog.Catalog, auth *Auth, log *slog.L
 // [Server.Stop], keeping at most max_connections open at once.
 func (s *Server) Serve(l net.Listener) error {
 	s.log.Info("server listening", "addr", l.Addr().String())
-	return s.grpc.Serve(limitListener(l, s.settings.MaxConnections))
+	limited := newLimitedListener(l, s.settings.MaxConnections)
+	s.lisMu.Lock()
+	s.lis = append(s.lis, limited)
+	s.lisMu.Unlock()
+	return s.grpc.Serve(limited)
+}
+
+// openConnections returns the number of connections open on the listeners
+// being served.
+func (s *Server) openConnections() int {
+	s.lisMu.Lock()
+	defer s.lisMu.Unlock()
+	n := 0
+	for _, l := range s.lis {
+		n += int(l.open.Load())
+	}
+	return n
 }
 
 // GracefulStop stops accepting connections and returns once in-flight RPCs
-// finish.
-func (s *Server) GracefulStop() { s.grpc.GracefulStop() }
+// finish. Health reports NOT_SERVING from the start, and Watch streams end
+// with UNAVAILABLE so the stop can finish. A Watch blocked sending to a
+// client that does not read cannot observe the stop; it ends only when Stop
+// is called, for example after the caller's grace period.
+func (s *Server) GracefulStop() {
+	s.beginStop()
+	s.grpc.GracefulStop()
+}
 
 // Stop closes every connection at once.
-func (s *Server) Stop() { s.grpc.Stop() }
+func (s *Server) Stop() {
+	s.beginStop()
+	s.grpc.Stop()
+}
+
+func (s *Server) beginStop() { s.stopOnce.Do(func() { close(s.stopping) }) }
+
+// draining reports whether a stop has begun.
+func (s *Server) draining() bool {
+	select {
+	case <-s.stopping:
+		return true
+	default:
+		return false
+	}
+}
 
 // --- Interceptors ---
 
-// loginMethod needs no session.
-const loginMethod = "/charmego.v1.AuthService/Login"
+// Methods that need no session.
+const (
+	loginMethod  = "/charmego.v1.AuthService/Login"
+	healthMethod = "/charmego.v1.MonitorService/Health"
+)
 
 type principalKey struct{}
 
 // authenticate resolves the session token into a [Principal] for handlers.
 func (s *Server) authenticate(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	if info.FullMethod == loginMethod {
+	if info.FullMethod == loginMethod || info.FullMethod == healthMethod {
 		return handler(ctx, req)
 	}
+	ctx, err := s.session(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return handler(ctx, req)
+}
+
+// authenticateStream is [Server.authenticate] for streaming RPCs.
+func (s *Server) authenticateStream(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	ctx, err := s.session(ss.Context())
+	if err != nil {
+		return err
+	}
+	return handler(srv, &contextStream{ServerStream: ss, ctx: ctx})
+}
+
+// session returns ctx carrying the [Principal] of its bearer token.
+func (s *Server) session(ctx context.Context) (context.Context, error) {
 	token, ok := bearerToken(ctx)
 	if !ok {
 		return nil, status.Error(codes.Unauthenticated, `missing "authorization: Bearer <token>" header`)
@@ -102,8 +205,16 @@ func (s *Server) authenticate(ctx context.Context, req any, info *grpc.UnaryServ
 	if err != nil {
 		return nil, s.status(err)
 	}
-	return handler(context.WithValue(ctx, principalKey{}, p), req)
+	return context.WithValue(ctx, principalKey{}, p), nil
 }
+
+// contextStream is a server stream with a replaced context.
+type contextStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (c *contextStream) Context() context.Context { return c.ctx }
 
 func bearerToken(ctx context.Context) (string, bool) {
 	md, _ := metadata.FromIncomingContext(ctx)
@@ -143,6 +254,17 @@ func (s *Server) recoverPanics(ctx context.Context, req any, info *grpc.UnarySer
 		}
 	}()
 	return handler(ctx, req)
+}
+
+// recoverStreamPanics is [Server.recoverPanics] for streaming RPCs.
+func (s *Server) recoverStreamPanics(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("panic in handler", "method", info.FullMethod, "panic", r, "stack", string(debug.Stack()))
+			err = status.Error(codes.Internal, "internal error")
+		}
+	}()
+	return handler(srv, ss)
 }
 
 // --- Errors ---
@@ -192,7 +314,9 @@ func invalid(format string, args ...any) error {
 
 // limitListener caps the number of open connections accepted from l: Accept
 // waits while n connections are open.
-func limitListener(l net.Listener, n int) net.Listener {
+func limitListener(l net.Listener, n int) net.Listener { return newLimitedListener(l, n) }
+
+func newLimitedListener(l net.Listener, n int) *limitedListener {
 	return &limitedListener{Listener: l, slots: make(chan struct{}, n), done: make(chan struct{})}
 }
 
@@ -201,6 +325,7 @@ type limitedListener struct {
 	slots     chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
+	open      atomic.Int32 // accepted connections not yet closed
 }
 
 func (l *limitedListener) Accept() (net.Conn, error) {
@@ -214,7 +339,8 @@ func (l *limitedListener) Accept() (net.Conn, error) {
 		<-l.slots
 		return nil, err
 	}
-	return &limitedConn{Conn: conn, release: func() { <-l.slots }}, nil
+	l.open.Add(1)
+	return &limitedConn{Conn: conn, release: func() { l.open.Add(-1); <-l.slots }}, nil
 }
 
 func (l *limitedListener) Close() error {

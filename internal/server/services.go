@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -133,6 +134,9 @@ func (d definitionService) CreateDatabase(ctx context.Context, req *pb.CreateDat
 	if err := d.requireSuperuser(ctx); err != nil {
 		return nil, err
 	}
+	// Under grantMu so it never runs while a rename moves grants.
+	d.grantMu.Lock()
+	defer d.grantMu.Unlock()
 	return &pb.CreateDatabaseResponse{}, d.status(d.catalog.CreateDatabase(req.GetName()))
 }
 
@@ -149,6 +153,91 @@ func (d definitionService) DropDatabase(ctx context.Context, req *pb.DropDatabas
 	return &pb.DropDatabaseResponse{}, d.dropDatabase(req.GetName())
 }
 
+func (d definitionService) RenameDatabase(ctx context.Context, req *pb.RenameDatabaseRequest) (*pb.RenameDatabaseResponse, error) {
+	if err := validateName("name", "database", req.GetName()); err != nil {
+		return nil, err
+	}
+	if err := validateName("new_name", "database", req.GetNewName()); err != nil {
+		return nil, err
+	}
+	if err := d.requireSuperuser(ctx); err != nil {
+		return nil, err
+	}
+	if req.GetName() == d.settings.DefaultDatabase {
+		return nil, status.Errorf(codes.FailedPrecondition, "the default database %q cannot be renamed", req.GetName())
+	}
+	if req.GetName() == req.GetNewName() {
+		return nil, status.Error(codes.InvalidArgument, "new_name must differ from name")
+	}
+	return &pb.RenameDatabaseResponse{}, d.renameDatabase(req.GetName(), req.GetNewName())
+}
+
+// renameDatabase renames a database and moves its grants to the new name.
+//
+// The catalog saves the rename marker before anything else, so every later
+// step is recorded and grants are only ever written for a name the catalog
+// reserves. If the rename did not take effect, no grant was touched. Once it
+// took effect (its marker is pending and newName exists) the grants are
+// copied to newName, then revoked from name, and the rename is finished. If
+// copying or revoking fails the marker stays, so the old name stays reserved
+// and finishRenames, at the next start or the next rename or drop, completes
+// the move; until then the users lose access to the renamed database, never
+// gain any. Once the rename took effect the call succeeds: stores that
+// failed to close or reopen are logged (the next start reopens them).
+func (s *Server) renameDatabase(name, newName string) error {
+	s.grantMu.Lock()
+	defer s.grantMu.Unlock()
+	s.finishRenames()
+	if _, err := s.catalog.Database(name); err != nil {
+		return s.status(err)
+	}
+	if _, err := s.catalog.Database(newName); err == nil {
+		return s.status(fmt.Errorf("%w: database %q", store.ErrExists, newName))
+	}
+	err := s.catalog.RenameDatabase(name, newName)
+	_, dbErr := s.catalog.Database(newName)
+	if s.catalog.PendingRenames()[newName] != name || dbErr != nil { // the rename did not take effect
+		return s.status(err)
+	}
+	if err != nil {
+		s.log.Error("rename database: store errors", "database", newName, "error", err)
+	}
+	if _, err := s.auth.CopyGrants(name, newName); err != nil {
+		s.log.Error("finish rename", "database", newName, "renamed_from", name, "error", err)
+		return nil
+	}
+	s.revokeAndFinish(name, newName)
+	return nil
+}
+
+// revokeAndFinish revokes the grants on old, whose database was renamed to
+// newName, and clears the rename marker. If revoking fails the marker stays,
+// so old is not released while its grants remain; the next start retries.
+// The caller holds grantMu, or it runs at startup.
+func (s *Server) revokeAndFinish(old, newName string) {
+	if _, err := s.auth.RevokeDatabase(old); err != nil {
+		s.log.Error("finish rename", "database", newName, "renamed_from", old, "error", err)
+		return
+	}
+	if err := s.catalog.FinishRename(newName); err != nil {
+		s.log.Error("finish rename", "database", newName, "renamed_from", old, "error", err)
+	}
+}
+
+// finishRenames completes renames that took effect but were not finished:
+// it moves the grants of the old name to the new one and clears the marker.
+// The caller holds grantMu, or it runs at startup. Errors are logged and
+// the remaining renames still run.
+func (s *Server) finishRenames() {
+	for newName, old := range s.catalog.PendingRenames() {
+		if _, err := s.auth.CopyGrants(old, newName); err != nil {
+			s.log.Error("finish rename", "database", newName, "renamed_from", old, "error", err)
+			continue
+		}
+		s.revokeAndFinish(old, newName)
+	}
+}
+
 // dropDatabase drops name and every grant on it, so a database created
 // later with the same name never inherits them.
 //
@@ -159,6 +248,7 @@ func (d definitionService) DropDatabase(ctx context.Context, req *pb.DropDatabas
 func (s *Server) dropDatabase(name string) error {
 	s.grantMu.Lock()
 	defer s.grantMu.Unlock()
+	s.finishRenames()
 	if _, err := s.catalog.Database(name); err != nil {
 		return s.status(err)
 	}
@@ -236,6 +326,25 @@ func (d definitionService) DropStore(ctx context.Context, req *pb.DropStoreReque
 		return nil, err
 	}
 	return &pb.DropStoreResponse{}, d.status(db.DropStore(req.GetStore().GetStore()))
+}
+
+func (d definitionService) AlterStoreSchema(ctx context.Context, req *pb.AlterStoreSchemaRequest) (*pb.AlterStoreSchemaResponse, error) {
+	if err := validateRef(req.GetStore()); err != nil {
+		return nil, err
+	}
+	schema, err := toSchema(req.GetSchema())
+	if err != nil {
+		return nil, err
+	}
+	db, err := d.database(ctx, "store.database", req.GetStore().GetDatabase(), PrivilegeAdmin)
+	if err != nil {
+		return nil, err
+	}
+	info, err := db.AlterStoreSchema(req.GetStore().GetStore(), schema)
+	if err != nil {
+		return nil, d.status(err)
+	}
+	return &pb.AlterStoreSchemaResponse{Store: fromStoreInfo(info)}, nil
 }
 
 func (d definitionService) ListStores(ctx context.Context, req *pb.ListStoresRequest) (*pb.ListStoresResponse, error) {
@@ -357,6 +466,43 @@ func (q queryService) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetRespo
 		return nil, q.opStatus(req.GetStore(), err)
 	}
 	return &pb.GetResponse{Record: fromRecord(rec)}, nil
+}
+
+func (q queryService) List(ctx context.Context, req *pb.ListRequest) (*pb.ListResponse, error) {
+	if err := validateRef(req.GetStore()); err != nil {
+		return nil, err
+	}
+	size, after, err := validatePage(req.GetPageSize(), req.GetPageToken())
+	if err != nil {
+		return nil, err
+	}
+	st, err := q.store(ctx, req.GetStore(), PrivilegeRead)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := st.List(after, size)
+	if err != nil {
+		return nil, q.opStatus(req.GetStore(), err)
+	}
+	resp := &pb.ListResponse{}
+	if len(recs) == size {
+		// A full page may be the last: probe for one more record, so the
+		// token is empty on the last page. (Asking for size+1 at once would
+		// exceed the store's limit when size is 1000.)
+		last := recs[size-1].ID
+		more, err := st.List(last, 1)
+		if err != nil {
+			return nil, q.opStatus(req.GetStore(), err)
+		}
+		if len(more) > 0 {
+			resp.NextPageToken = pageToken(last)
+		}
+	}
+	resp.Records = make([]*pb.Record, len(recs))
+	for i, rec := range recs {
+		resp.Records[i] = fromRecord(rec)
+	}
+	return resp, nil
 }
 
 func (q queryService) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {

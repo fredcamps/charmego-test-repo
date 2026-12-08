@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math"
 	"slices"
@@ -28,39 +29,80 @@ func parseID(id string) (uint64, error) {
 
 func formatID(id uint64) string { return strconv.FormatUint(id, 10) }
 
+// vectorChange returns the change of kind that wrote rec as record id. The
+// record is a copy.
+func vectorChange(kind ChangeKind, id uint64, rec Record) Change {
+	return Change{Kind: kind, ID: formatID(id), Record: Record{
+		ID:       formatID(id),
+		Vector:   slices.Clone(rec.Vector),
+		Metadata: maps.Clone(rec.Metadata),
+	}}
+}
+
+// vectorBatchCommit returns the commit of a batch that wrote ids (one per op).
+// Each written ID appears once, at its first position, with the kind and
+// record of its last operation; OpCheck reports nothing.
+func vectorBatchCommit(ops []Op, ids []uint64) Commit {
+	var changes []Change
+	at := make(map[uint64]int)
+	for i, op := range ops {
+		if op.Kind == OpCheck {
+			continue
+		}
+		var ch Change
+		if op.Kind == OpDelete {
+			ch = Change{Kind: ChangeDelete, ID: formatID(ids[i])}
+		} else {
+			ch = vectorChange(opChangeKind(op.Kind), ids[i], op.Record)
+		}
+		if j, ok := at[ids[i]]; ok {
+			changes[j] = ch
+			continue
+		}
+		at[ids[i]] = len(changes)
+		changes = append(changes, ch)
+	}
+	return Commit{Changes: changes, Batch: true}
+}
+
 // --- DiskANN engine ---
 
 // diskannStore is the [EngineDiskANN] implementation of [Store]: a durable
 // [vector.DB].
+//
+// Concurrency: writeMu serializes writes with their OnCommit calls, so the
+// callbacks run in commit order.
 type diskannStore struct {
-	db *vector.DB
+	db       *vector.DB
+	onCommit func(Commit)
+	writeMu  sync.Mutex
 }
 
 var _ Store = (*diskannStore)(nil)
 
-func openDiskANN(dir string, opts vector.Options) (*diskannStore, error) {
+func openDiskANN(dir string, opts vector.Options, onCommit func(Commit)) (*diskannStore, error) {
 	db, err := vector.Open(dir, opts)
 	if err != nil {
 		return nil, wrap(ErrInvalid, err)
 	}
-	return &diskannStore{db: db}, nil
+	return &diskannStore{db: db, onCommit: onCommit}, nil
 }
 
 func (s *diskannStore) Engine() Engine { return EngineDiskANN }
 
 func (s *diskannStore) Insert(rec Record) error {
-	return s.write(rec, s.db.Insert)
+	return s.write(rec, ChangeInsert, s.db.Insert)
 }
 
 func (s *diskannStore) Upsert(rec Record) error {
-	return s.write(rec, s.db.Upsert)
+	return s.write(rec, ChangeUpsert, s.db.Upsert)
 }
 
 func (s *diskannStore) Update(rec Record) error {
-	return s.write(rec, s.db.Update)
+	return s.write(rec, ChangeUpdate, s.db.Update)
 }
 
-func (s *diskannStore) write(rec Record, op func(uint64, []float32, map[string]string) error) error {
+func (s *diskannStore) write(rec Record, kind ChangeKind, op func(uint64, []float32, map[string]string) error) error {
 	if err := requireVectorRecord(rec); err != nil {
 		return err
 	}
@@ -68,7 +110,15 @@ func (s *diskannStore) write(rec Record, op func(uint64, []float32, map[string]s
 	if err != nil {
 		return err
 	}
-	return vectorError(op(id, rec.Vector, rec.Metadata))
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := op(id, rec.Vector, rec.Metadata); err != nil {
+		return vectorError(err)
+	}
+	if s.onCommit != nil {
+		s.onCommit(Commit{Changes: []Change{vectorChange(kind, id, rec)}})
+	}
+	return nil
 }
 
 func (s *diskannStore) Delete(id string) error {
@@ -76,7 +126,15 @@ func (s *diskannStore) Delete(id string) error {
 	if err != nil {
 		return err
 	}
-	return vectorError(s.db.Delete(n))
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if err := s.db.Delete(n); err != nil {
+		return vectorError(err)
+	}
+	if s.onCommit != nil {
+		s.onCommit(Commit{Changes: []Change{{Kind: ChangeDelete, ID: formatID(n)}}})
+	}
+	return nil
 }
 
 func (s *diskannStore) Get(id string) (Record, error) {
@@ -89,6 +147,29 @@ func (s *diskannStore) Get(id string) (Record, error) {
 		return Record{}, vectorError(err)
 	}
 	return Record{ID: id, Vector: rec.Vector, Metadata: rec.Metadata}, nil
+}
+
+// List returns up to limit records with ID greater than after, in numeric
+// order.
+func (s *diskannStore) List(after string, limit int) ([]Record, error) {
+	if err := checkListLimit(limit); err != nil {
+		return nil, err
+	}
+	afterID, hasAfter, err := parseListAfter(after)
+	if err != nil {
+		return nil, err
+	}
+	keys := func() (iter.Seq[uint64], error) {
+		var ids []uint64
+		err := s.db.ScanMetadata(func(id uint64, _ map[string]string) error {
+			ids = append(ids, id)
+			return nil
+		})
+		return slices.Values(ids), vectorError(err)
+	}
+	return listRecords(keys, afterID, hasAfter, limit, func(id uint64) (Record, error) {
+		return s.Get(formatID(id))
+	})
 }
 
 // Search returns the q.K nearest records to q.Vector. Hit records carry ID
@@ -117,7 +198,13 @@ func (s *diskannStore) scanRecords(fn func(Record) error) error {
 	}))
 }
 
-func (s *diskannStore) Close() error { return s.db.Close() }
+// Close waits for any write and its OnCommit call in progress, so no commit
+// is reported after Close returns.
+func (s *diskannStore) Close() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	return s.db.Close()
+}
 
 // vectorError maps the errors of package vector to store sentinels.
 func vectorError(err error) error {
@@ -147,11 +234,12 @@ type hnswStore struct {
 	metric   distance.Metric
 	metadata map[uint64]map[string]string
 	closed   bool
+	onCommit func(Commit) // called with mu held for writing
 }
 
 var _ Store = (*hnswStore)(nil)
 
-func openHNSW(opts vector.Options) (*hnswStore, error) {
+func openHNSW(opts vector.Options, onCommit func(Commit)) (*hnswStore, error) {
 	if opts.R != 0 || opts.BuildL != 0 || opts.SearchL != 0 || opts.Alpha != 0 {
 		return nil, fmt.Errorf("%w: hnsw engine takes no DiskANN options (R, BuildL, SearchL, Alpha)", ErrInvalid)
 	}
@@ -167,7 +255,7 @@ func openHNSW(opts vector.Options) (*hnswStore, error) {
 	if err != nil {
 		return nil, wrap(ErrInvalid, err)
 	}
-	return &hnswStore{index: index, metric: metric, metadata: make(map[uint64]map[string]string)}, nil
+	return &hnswStore{index: index, metric: metric, metadata: make(map[uint64]map[string]string), onCommit: onCommit}, nil
 }
 
 func metricOr(m, fallback distance.Metric) distance.Metric {
@@ -180,7 +268,7 @@ func metricOr(m, fallback distance.Metric) distance.Metric {
 func (s *hnswStore) Engine() Engine { return EngineHNSW }
 
 func (s *hnswStore) Insert(rec Record) error {
-	return s.write(rec, func(exists bool) error {
+	return s.write(rec, ChangeInsert, func(exists bool) error {
 		if exists {
 			return fmt.Errorf("%w: %s", ErrExists, rec.ID)
 		}
@@ -189,11 +277,11 @@ func (s *hnswStore) Insert(rec Record) error {
 }
 
 func (s *hnswStore) Upsert(rec Record) error {
-	return s.write(rec, func(bool) error { return nil })
+	return s.write(rec, ChangeUpsert, func(bool) error { return nil })
 }
 
 func (s *hnswStore) Update(rec Record) error {
-	return s.write(rec, func(exists bool) error {
+	return s.write(rec, ChangeUpdate, func(exists bool) error {
 		if !exists {
 			return fmt.Errorf("%w: %s", ErrNotFound, rec.ID)
 		}
@@ -203,7 +291,7 @@ func (s *hnswStore) Update(rec Record) error {
 
 // write validates rec, lets check accept or refuse it given whether its ID
 // exists, then stores it.
-func (s *hnswStore) write(rec Record, check func(exists bool) error) error {
+func (s *hnswStore) write(rec Record, kind ChangeKind, check func(exists bool) error) error {
 	if err := requireVectorRecord(rec); err != nil {
 		return err
 	}
@@ -228,6 +316,9 @@ func (s *hnswStore) write(rec Record, check func(exists bool) error) error {
 		return wrap(ErrInvalid, err)
 	}
 	s.metadata[id] = maps.Clone(rec.Metadata)
+	if s.onCommit != nil {
+		s.onCommit(Commit{Changes: []Change{vectorChange(kind, id, rec)}})
+	}
 	return nil
 }
 
@@ -261,6 +352,9 @@ func (s *hnswStore) Delete(id string) error {
 		return fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	delete(s.metadata, n)
+	if s.onCommit != nil {
+		s.onCommit(Commit{Changes: []Change{{Kind: ChangeDelete, ID: formatID(n)}}})
+	}
 	return nil
 }
 
@@ -279,6 +373,33 @@ func (s *hnswStore) Get(id string) (Record, error) {
 		return Record{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
 	return Record{ID: id, Vector: vec, Metadata: maps.Clone(s.metadata[n])}, nil
+}
+
+// List returns up to limit records with ID greater than after, in numeric
+// order.
+func (s *hnswStore) List(after string, limit int) ([]Record, error) {
+	if err := checkListLimit(limit); err != nil {
+		return nil, err
+	}
+	afterID, hasAfter, err := parseListAfter(after)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	ids := pageAfter(maps.Keys(s.metadata), afterID, hasAfter, limit)
+	out := make([]Record, 0, len(ids))
+	for _, id := range ids {
+		vec, ok := s.index.Get(id)
+		if !ok { // metadata and index change together under mu
+			continue
+		}
+		out = append(out, Record{ID: formatID(id), Vector: vec, Metadata: maps.Clone(s.metadata[id])})
+	}
+	return out, nil
 }
 
 // Search returns the q.K nearest records to q.Vector. Hit records carry ID

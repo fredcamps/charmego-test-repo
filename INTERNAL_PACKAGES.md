@@ -7,13 +7,15 @@ map.
 
 ## Layers
 
-CharmeGo is built in five layers. Each layer only imports the layers below
+CharmeGo is built in five layers, plus the `changefeed` broker beside them. Each layer only imports the layers below
 it.
 
 ```
- server                     gRPC API, users and grants
+ server                     gRPC API, users and grants, monitoring
     |
  catalog                    databases -> stores, catalog.json
+    |      \
+    |       changefeed      in-process change broker (catalog, server -> watchers)
     |
  store ---------- config    one interface for every engine, schemas, routing
     |                       (config: settings file)
@@ -34,8 +36,9 @@ Dependencies, as imported:
 
 | Package | Imports (internal) |
 |---|---|
-| `server` | `catalog`, `config`, `fsutil`, `graph`, `olap`, `store`, `vector/distance` |
-| `catalog` | `config`, `fsutil`, `store`, `vector/distance` |
+| `server` | `catalog`, `changefeed`, `config`, `fsutil`, `graph`, `olap`, `store`, `vector/distance` |
+| `catalog` | `changefeed`, `config`, `fsutil`, `store`, `vector/distance` |
+| `changefeed` | `store` |
 | `config` | `store`, `vector`, `vector/diskann`, `vector/distance`, `vector/hnsw` |
 | `store` | `fsutil`, `graph`, `olap`, `vector`, `vector/distance`, `vector/hnsw` |
 | `graph`, `olap` | `sssp` |
@@ -54,19 +57,51 @@ its own engine, schema and vector shape.
 - `catalog.Open(settings)` opens every database and store listed in
   `catalog.json`, creates the default database on first start, and removes
   leftovers of interrupted drops.
-- `Catalog`: `CreateDatabase`, `DropDatabase`, `Databases`, `Database`,
+- `Catalog`: `CreateDatabase`, `DropDatabase`, `RenameDatabase`, `Databases`, `Database`,
   `Close`.
-- `Database`: `CreateStore(name, StoreOptions)`, `DropStore`, `Store`,
-  `Stores`.
+- `Database`: `CreateStore(name, StoreOptions)`, `DropStore`, `AlterStoreSchema`,
+  `Store`, `Stores`.
 - `catalog.json` is the source of truth and is replaced atomically on every
-  change. A store's engine, schema, vector dimension and metric are fixed at
-  creation and recorded there, so changing global settings later never
+  change. A store's engine, vector dimension and metric are fixed at
+  creation and recorded there (its schema can be changed with
+  `AlterStoreSchema`), so changing global settings later never
   breaks an existing store.
 - Dropping writes the catalog first, then closes and deletes files; a crash
   in between leaves files that the next `Open` removes. If `catalog.json` is
   missing while data exists, `Open` refuses to start instead of deleting it.
+- Renaming records `renamed_from` (the marker) on the database entry in
+  `catalog.json`, then renames the directory and reopens the stores that
+  have files on disk (those with a `store.Config.Path`); in-memory stores
+  stay open. A crash in between leaves the marker, and the next `Open`
+  finishes the rename. Once the rename took effect the server copies the
+  grants to the new name, revokes the old ones, then clears the marker
+  (`FinishRename`).
 - Errors match the `store` sentinels (`store.ErrNotFound`, `ErrExists`,
   `ErrInvalid`, `ErrClosed`).
+- **Change publishing:** `catalog.Open(settings, catalog.WithBroker(b))`
+  sets every store's `OnCommit` to publish its commits to `b`, and publishes
+  `StoreCreated`, `StoreDropped`, `DatabaseCreated`, `DatabaseDropped` and
+  `DatabaseRenamed` after each successful create, drop or rename.
+
+## changefeed
+
+**In-process change broker.** `NewBroker()`; publishers call
+`PublishCommit(db, store, commit)`, `PublishCatalog(db, store, kind)` and
+`PublishAccess(user)`; watchers call `Subscribe(Filter{Database, Stores})`
+and read `Subscription.Events()`.
+
+- A filter with a database gets that database's record changes and store
+  events (optionally only some stores) and its `DatabaseDropped` or `DatabaseRenamed`, after
+  which the subscription ends. An empty database is the catalog feed:
+  `DatabaseCreated`, `DatabaseDropped`, `DatabaseRenamed` and `AccessChanged`.
+- `PublishRename(old, new)` sends `DatabaseRenamed` (`Event.NewName` is the
+  new name) to the catalog feed and to the subscribers of `old`, then ends
+  the latter.
+- Events of one database arrive in publish order; the changes of one batch
+  share a `BatchID`.
+- Each subscription has a queue of `QueueSize` (1024) events. Publishing
+  never blocks: a full queue ends that subscription with `Lagged()` true;
+  others are unaffected.
 
 ## config
 
@@ -93,7 +128,8 @@ per line, `#` comments) into a `Settings` struct.
 graph and vector data: `Insert`, `Upsert`, `Update`, `Delete`, `Get`,
 `Search`, `Len`, `Close`, plus `Apply` (an atomic batch of operations, with
 `OpCheck` preconditions for compare-and-set; a failed check is
-`ErrConflict`). Records use one model, `store.Record` (ID, vector,
+`ErrConflict`), and `List(after, limit)` (records in ID order after an ID,
+for paging). Records use one model, `store.Record` (ID, vector,
 metadata, direction, edges); an engine rejects fields it cannot store with
 `ErrUnsupported`.
 
@@ -115,6 +151,13 @@ metadata, direction, edges); an engine rejects fields it cannot store with
   keep their schema in a file next to their data; a changed schema is
   accepted only if every stored record satisfies it.
 - `Analytical` is the interface of stores that also have `Snapshot()`.
+- **Commit reporting:** `Config.OnCommit` receives one `Commit` per
+  committed write (its `Change`s: kind, ID, record after the write; `Batch`
+  for `Apply`), after the write is durable and under the store's write lock.
+  Graph stores also report neighbors whose stored edges changed as
+  `ChangeUpdate` (from the `graph` commit hook). Failed writes and journal
+  replay report nothing. `store` does not import `catalog` or
+  `changefeed`.
 - Errors: `ErrNotFound`, `ErrExists`, `ErrInvalid`, `ErrUnsupported`,
   `ErrConflict`, `ErrClosed`, `ErrNoRoute`, with the engine's own error
   kept in the chain.
@@ -141,6 +184,11 @@ metadata type `T`.
 - **Journal** (`journal.go`): `FileJournal` appends each committed
   transaction as one JSON line and syncs it before `Commit` returns;
   `Replay` rebuilds a graph from it, ignoring a torn last line.
+- **Commit hook:** `SetCommitHook` registers a callback that `Commit` calls
+  after the journal append, under the write lock, with the nodes the
+  transaction changed (including neighbors whose relations changed) and the
+  keys it removed. Not called on rollback, failure or `Replay`; the hook must
+  not call `Graph` methods.
 - **Shortest paths:** `ShortestPath` / `ShortestPathWith` (also on `Tx`,
   seeing uncommitted changes) copy the part of the graph reachable from the
   source under the read lock, then run Delta-Stepping (`sssp`) without
@@ -251,8 +299,9 @@ usage is documented in [docs/API.md](docs/API.md).
   statement class: `DefinitionService` (DDL: databases, stores, schemas),
   `DataService` (DML: insert, upsert, update, delete, and atomic `Batch`
   with compare-and-set checks), `QueryService` (DQL: get, search, count,
-  and graph analytics on `graph-olap` stores), and `ControlService` (DCL:
-  users and grants), plus `AuthService` (login, logout). Go code is
+  list, and graph analytics on `graph-olap` stores), and `ControlService`
+  (DCL: users and grants), plus `AuthService` (login, logout) and
+  `MonitorService` (health, statistics, live changes). Go code is
   generated into `gen/` with `go generate ./internal/server` (buf); commit
   it after changing the proto.
 - **Strict validation** (`validate.go`): every request is checked before it
@@ -273,6 +322,15 @@ usage is documented in [docs/API.md](docs/API.md).
   `Revoke` out, so no grant outlives its database. `stress_test.go` runs
   writers, compare-and-set counters, readers, store and database churn and
   logins together under `-race`.
+- **Monitoring** (`monitor.go`): `Health` (no token; `NOT_SERVING` once a
+  graceful stop begins), `Stats` (superuser; per-method counters and a
+  60-second latency ring recorded by a unary interceptor, connections,
+  runtime, per-database record counts) and `Watch`, which streams a
+  `changefeed` subscription (`server.New(..., server.WithBroker(b))`; the
+  same broker is given to `catalog` and `Auth.SetBroker`). `Watch`
+  re-checks the session and READ every 5 s; lag ends it with
+  `RESOURCE_EXHAUSTED`, a dropped database with `NOT_FOUND`, a stop with
+  `UNAVAILABLE`.
 - **Settings enforced:** `host`/`port`, `max_connections`,
   `max_receive_message_length`, `number_of_workers`,
   `slow_query_logging`. SIGINT/SIGTERM stop gracefully.

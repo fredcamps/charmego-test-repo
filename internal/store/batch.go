@@ -88,13 +88,31 @@ func (s *graphStore) Apply(ops []Op) error {
 		}
 	}
 	return s.transact(func(tx *graph.Tx[graphMetadata]) error {
+		s.pending = pendingWrite{kinds: make(map[string]ChangeKind, len(ops)), batch: true}
 		for i, op := range ops {
+			if op.Kind != OpCheck {
+				s.pending.kinds[op.id()] = opChangeKind(op.Kind)
+			}
 			if err := applyGraphOp(tx, op); err != nil {
 				return batchError(i, err)
 			}
 		}
 		return nil
 	})
+}
+
+// opChangeKind returns the change kind of a writing operation kind.
+func opChangeKind(k OpKind) ChangeKind {
+	switch k {
+	case OpInsert:
+		return ChangeInsert
+	case OpUpsert:
+		return ChangeUpsert
+	case OpUpdate:
+		return ChangeUpdate
+	default: // OpDelete
+		return ChangeDelete
+	}
 }
 
 // transact runs fn in one transaction of the open graph.
@@ -153,14 +171,25 @@ func (s *diskannStore) Apply(ops []Op) error {
 	if err != nil {
 		return err
 	}
-	return vectorError(s.db.Transaction(func(tx *vector.Tx) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	err = s.db.Transaction(func(tx *vector.Tx) error {
 		for i, op := range ops {
 			if err := applyDiskANNOp(tx, op, ids[i]); err != nil {
 				return batchError(i, err)
 			}
 		}
 		return nil
-	}))
+	})
+	if err != nil {
+		return vectorError(err)
+	}
+	if s.onCommit != nil {
+		if cm := vectorBatchCommit(ops, ids); len(cm.Changes) > 0 {
+			s.onCommit(cm)
+		}
+	}
+	return nil
 }
 
 func applyDiskANNOp(tx *vector.Tx, op Op, id uint64) error {
@@ -241,6 +270,11 @@ func (s *hnswStore) Apply(ops []Op) error {
 			return batchError(i, err)
 		}
 	}
+	if s.onCommit != nil {
+		if cm := vectorBatchCommit(ops, ids); len(cm.Changes) > 0 {
+			s.onCommit(cm)
+		}
+	}
 	return nil
 }
 
@@ -289,12 +323,19 @@ func (s *hnswStore) rollbackLocked(undo []hnswUndo) {
 // --- Schema wrapper ---
 
 // Apply checks and normalizes every written record against the schema, then
-// applies ops to the wrapped store.
+// applies ops to the wrapped store, holding the read lock throughout (see
+// [schemaStore]).
 func (s *schemaStore) Apply(ops []Op) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	schema := s.schema.Load()
+	if schema == nil {
+		return s.Store.Apply(ops)
+	}
 	checked := make([]Op, len(ops))
 	for i, op := range ops {
 		if op.Kind >= OpInsert && op.Kind <= OpUpdate {
-			rec, err := s.schema.apply(op.Record)
+			rec, err := schema.apply(op.Record)
 			if err != nil {
 				return batchError(i, err)
 			}

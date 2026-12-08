@@ -21,6 +21,7 @@
 //   - DataService (DML): writes to the records of a store.
 //   - QueryService (DQL): reads, searches and graph analytics.
 //   - ControlService (DCL): users and grants.
+//   - MonitorService: health, server statistics and change streams.
 syntax = "proto3";
 
 package charmego.v1;
@@ -158,10 +159,15 @@ service DefinitionService {
   rpc CreateDatabase(CreateDatabaseRequest) returns (CreateDatabaseResponse);
   // The default database cannot be dropped (FAILED_PRECONDITION).
   rpc DropDatabase(DropDatabaseRequest) returns (DropDatabaseResponse);
+  // Renames a database with its stores, data and grants. Superuser only.
+  rpc RenameDatabase(RenameDatabaseRequest) returns (RenameDatabaseResponse);
   // Lists the databases the caller has any grant on.
   rpc ListDatabases(ListDatabasesRequest) returns (ListDatabasesResponse);
   rpc CreateStore(CreateStoreRequest) returns (CreateStoreResponse);
   rpc DropStore(DropStoreRequest) returns (DropStoreResponse);
+  // Replaces the store's schema; an unset schema removes it. Every stored
+  // record must satisfy the new schema (INVALID_ARGUMENT otherwise).
+  rpc AlterStoreSchema(AlterStoreSchemaRequest) returns (AlterStoreSchemaResponse);
   rpc ListStores(ListStoresRequest) returns (ListStoresResponse);
   rpc DescribeStore(DescribeStoreRequest) returns (DescribeStoreResponse);
 }
@@ -176,6 +182,12 @@ message DropDatabaseRequest {
 }
 message DropDatabaseResponse {}
 
+message RenameDatabaseRequest {
+  string name = 1; // required
+  string new_name = 2; // required
+}
+message RenameDatabaseResponse {}
+
 message ListDatabasesRequest {}
 message ListDatabasesResponse {
   repeated string names = 1; // sorted
@@ -188,10 +200,18 @@ message CreateStoreRequest {
   uint32 vector_dimension = 3;
   // Vector engines only.
   Metric vector_metric = 4;
-  // Optional; fixed for the store's lifetime.
+  // Optional; change it later with AlterStoreSchema.
   Schema schema = 5;
 }
 message CreateStoreResponse {
+  StoreInfo store = 1;
+}
+
+message AlterStoreSchemaRequest {
+  StoreRef store = 1; // required
+  Schema schema = 2; // unset removes the schema
+}
+message AlterStoreSchemaResponse {
   StoreInfo store = 1;
 }
 
@@ -314,6 +334,10 @@ service QueryService {
   // metadata contains text.
   rpc Search(SearchRequest) returns (SearchResponse);
   rpc Count(CountRequest) returns (CountResponse);
+  // One page of records in ID order: string order for graph stores, numeric
+  // order for vector stores. INVALID_ARGUMENT for a bad page_size or
+  // page_token.
+  rpc List(ListRequest) returns (ListResponse);
 
   // Least total weight path; NOT_FOUND if unreachable or a node is missing,
   // FAILED_PRECONDITION on a negative weight.
@@ -333,6 +357,20 @@ message GetRequest {
 }
 message GetResponse {
   Record record = 1;
+}
+
+message ListRequest {
+  StoreRef store = 1; // required
+  // 1-1000; 0 means 100.
+  uint32 page_size = 2;
+  // From a previous response's next_page_token; empty starts at the first
+  // record. Opaque to clients.
+  string page_token = 3;
+}
+message ListResponse {
+  repeated Record records = 1;
+  // Empty on the last page.
+  string next_page_token = 2;
 }
 
 message SearchRequest {
@@ -454,7 +492,7 @@ enum Privilege {
   PRIVILEGE_READ = 1;
   // Plus DataService.
   PRIVILEGE_WRITE = 2;
-  // Plus CreateStore and DropStore.
+  // Plus CreateStore, DropStore and AlterStoreSchema.
   PRIVILEGE_ADMIN = 3;
 }
 
@@ -521,3 +559,131 @@ message RevokeRequest {
   string database = 2; // required; a database name or "*"
 }
 message RevokeResponse {}
+
+// ---------------------------------------------------------------------------
+// Monitoring
+// ---------------------------------------------------------------------------
+
+// MonitorService reports the server's health and statistics and streams
+// committed changes.
+service MonitorService {
+  // Needs no token. NOT_SERVING once a graceful stop has begun.
+  rpc Health(HealthRequest) returns (HealthResponse);
+  // Needs the superuser.
+  rpc Stats(StatsRequest) returns (StatsResponse);
+  // Streams the changes of a database (READ on it), or with an empty
+  // database the catalog feed (any valid session). The first message is
+  // ready. The stream ends with PERMISSION_DENIED or UNAUTHENTICATED when a
+  // re-check (at least every 5 s) fails, RESOURCE_EXHAUSTED when the client
+  // falls more than 1024 events behind, NOT_FOUND after the watched database
+  // is dropped, UNAVAILABLE when the server stops, and UNIMPLEMENTED when the
+  // server has no change broker.
+  // buf:lint:ignore RPC_RESPONSE_STANDARD_NAME
+  rpc Watch(WatchRequest) returns (stream WatchEvent);
+}
+
+message HealthRequest {}
+message HealthResponse {
+  ServingStatus status = 1;
+  string version = 2; // main module version, "devel" if unknown
+  int64 uptime_seconds = 3;
+}
+
+enum ServingStatus {
+  SERVING_STATUS_UNSPECIFIED = 0;
+  SERVING_STATUS_SERVING = 1;
+  SERVING_STATUS_NOT_SERVING = 2;
+}
+
+message StatsRequest {}
+message StatsResponse {
+  int64 uptime_seconds = 1;
+  uint32 open_connections = 2;
+  uint32 max_connections = 3;
+  uint32 rpcs_in_flight = 4; // unary RPCs
+  repeated MethodStats methods = 5; // sorted by method name
+  RuntimeStats runtime = 6;
+  repeated DatabaseStats databases = 7; // sorted by name
+  uint32 watch_streams = 8;
+}
+
+// MethodStats describes the unary calls of one method.
+message MethodStats {
+  string method = 1; // e.g. "/charmego.v1.QueryService/Search"
+  uint64 calls = 2; // since start
+  uint64 errors = 3; // since start, status != OK
+  uint64 calls_last_minute = 4;
+  double mean_ms_last_minute = 5;
+  // Upper bound of the latency histogram bucket holding the 99th
+  // percentile (bounds in ms: 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 50, 100,
+  // 250, 500, 1000, 2500, 5000, +Inf); 0 with no calls in the last minute.
+  double p99_ms_last_minute = 6;
+}
+
+message RuntimeStats {
+  uint32 goroutines = 1;
+  uint64 heap_in_use_bytes = 2;
+  uint64 sys_bytes = 3;
+  uint32 gc_count = 4;
+}
+
+message DatabaseStats {
+  string name = 1;
+  uint32 stores = 2;
+  uint64 records = 3;
+}
+
+message WatchRequest {
+  string database = 1; // "" = catalog feed
+  repeated string stores = 2; // empty = every store of the database
+}
+
+message WatchEvent {
+  uint64 sequence = 1; // reserved: always 0
+  oneof event {
+    Ready ready = 2;
+    Change change = 3;
+    CatalogChange catalog = 4;
+  }
+}
+
+// Ready is the first message of a stream: events committed from now on are
+// delivered.
+message Ready {}
+
+enum ChangeKind {
+  CHANGE_KIND_UNSPECIFIED = 0;
+  CHANGE_KIND_INSERT = 1;
+  CHANGE_KIND_UPSERT = 2;
+  CHANGE_KIND_UPDATE = 3; // also a graph neighbor whose stored edges changed
+  CHANGE_KIND_DELETE = 4;
+}
+
+// Change is one committed record change.
+message Change {
+  string store = 1;
+  ChangeKind kind = 2;
+  Record record = 3; // state after the write; unset for DELETE
+  string id = 4;
+  uint64 batch_id = 5; // 0 when not part of a batch
+  int64 time_unix_ms = 6;
+}
+
+enum CatalogKind {
+  CATALOG_KIND_UNSPECIFIED = 0;
+  CATALOG_KIND_STORE_CREATED = 1;
+  CATALOG_KIND_STORE_DROPPED = 2;
+  CATALOG_KIND_DATABASE_CREATED = 3;
+  CATALOG_KIND_DATABASE_DROPPED = 4;
+  CATALOG_KIND_ACCESS_CHANGED = 5; // the caller's own access changed
+  CATALOG_KIND_STORE_ALTERED = 6; // a store's schema changed
+  CATALOG_KIND_DATABASE_RENAMED = 7; // a database was renamed; new_name holds its new name
+}
+
+message CatalogChange {
+  CatalogKind kind = 1;
+  string database = 2;
+  string store = 3;
+  int64 time_unix_ms = 4;
+  string new_name = 5; // DATABASE_RENAMED only
+}

@@ -3,10 +3,14 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -20,8 +24,10 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/fredcamps/charmego/internal/catalog"
+	"github.com/fredcamps/charmego/internal/changefeed"
 	"github.com/fredcamps/charmego/internal/config"
 	pb "github.com/fredcamps/charmego/internal/server/gen/charmego/v1"
+	"github.com/fredcamps/charmego/internal/store"
 )
 
 // client bundles the service stubs of one connection.
@@ -31,9 +37,11 @@ type client struct {
 	dml     pb.DataServiceClient
 	dql     pb.QueryServiceClient
 	dcl     pb.ControlServiceClient
+	mon     pb.MonitorServiceClient
 	server  *Server
 	authDB  *Auth
 	logs    *bytes.Buffer
+	lis     *bufconn.Listener
 	session context.Context // logged in as admin
 }
 
@@ -45,7 +53,8 @@ func newTestServer(t *testing.T, configure ...func(*config.Settings)) *client {
 	for _, f := range configure {
 		f(&settings)
 	}
-	cat, err := catalog.Open(settings)
+	broker := changefeed.NewBroker()
+	cat, err := catalog.Open(settings, catalog.WithBroker(broker))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,8 +62,9 @@ func newTestServer(t *testing.T, configure ...func(*config.Settings)) *client {
 	if err != nil {
 		t.Fatal(err)
 	}
+	auth.SetBroker(broker)
 	logs := &bytes.Buffer{}
-	srv := New(settings, cat, auth, slog.New(slog.NewTextHandler(logs, nil)))
+	srv := New(settings, cat, auth, slog.New(slog.NewTextHandler(logs, nil)), WithBroker(broker))
 	lis := bufconn.Listen(1 << 20)
 	go srv.Serve(lis)
 	t.Cleanup(func() {
@@ -72,7 +82,7 @@ func newTestServer(t *testing.T, configure ...func(*config.Settings)) *client {
 	c := &client{
 		auth: pb.NewAuthServiceClient(conn), ddl: pb.NewDefinitionServiceClient(conn),
 		dml: pb.NewDataServiceClient(conn), dql: pb.NewQueryServiceClient(conn),
-		dcl: pb.NewControlServiceClient(conn), server: srv, authDB: auth, logs: logs,
+		dcl: pb.NewControlServiceClient(conn), mon: pb.NewMonitorServiceClient(conn), server: srv, authDB: auth, logs: logs, lis: lis,
 	}
 	c.session = c.login(t, AdminUser, adminPassword)
 	return c
@@ -708,4 +718,439 @@ func TestServer_gracefulStop(t *testing.T) {
 	c.server.GracefulStop()
 	_, err := c.ddl.ListDatabases(c.session, &pb.ListDatabasesRequest{})
 	wantCode(t, err, codes.Unavailable)
+}
+
+func TestServer_list(t *testing.T) {
+	c := newTestServer(t)
+	g := ref("default", "g")
+	must(c.ddl.CreateStore(c.session, &pb.CreateStoreRequest{Store: g, Engine: pb.Engine_ENGINE_GRAPH}))
+	for i := 0; i < 250; i++ {
+		must(c.dml.Insert(c.session, &pb.InsertRequest{Store: g, Record: &pb.Record{Id: fmt.Sprintf("r%03d", i)}}))
+	}
+
+	var sizes []int
+	var seen []string
+	token := ""
+	for {
+		resp := must(c.dql.List(c.session, &pb.ListRequest{Store: g, PageToken: token}))
+		sizes = append(sizes, len(resp.GetRecords()))
+		for _, r := range resp.GetRecords() {
+			seen = append(seen, r.GetId())
+		}
+		token = resp.GetNextPageToken()
+		if token == "" {
+			break
+		}
+	}
+	if !slices.Equal(sizes, []int{100, 100, 50}) {
+		t.Fatalf("page sizes = %v, want [100 100 50]", sizes)
+	}
+	if len(seen) != 250 || !slices.IsSorted(seen) {
+		t.Fatalf("records = %d sorted=%v", len(seen), slices.IsSorted(seen))
+	}
+
+	// An exact multiple of the page size ends with an empty token.
+	resp := must(c.dql.List(c.session, &pb.ListRequest{Store: g, PageSize: 250}))
+	if len(resp.GetRecords()) != 250 || resp.GetNextPageToken() != "" {
+		t.Fatalf("full page: %d records, token %q", len(resp.GetRecords()), resp.GetNextPageToken())
+	}
+
+	resp = must(c.dql.List(c.session, &pb.ListRequest{Store: g, PageSize: 1000}))
+	if len(resp.GetRecords()) != 250 || resp.GetNextPageToken() != "" {
+		t.Fatalf("max page: %d records, token %q", len(resp.GetRecords()), resp.GetNextPageToken())
+	}
+
+	_, err := c.dql.List(c.session, &pb.ListRequest{Store: g, PageSize: 1001})
+	wantCode(t, err, codes.InvalidArgument)
+	_, err = c.dql.List(c.session, &pb.ListRequest{Store: g, PageToken: "garbage"})
+	wantCode(t, err, codes.InvalidArgument)
+	noPrefix := base64.RawURLEncoding.EncodeToString([]byte("r001"))
+	_, err = c.dql.List(c.session, &pb.ListRequest{Store: g, PageToken: noPrefix})
+	wantCode(t, err, codes.InvalidArgument)
+
+	must(c.dcl.CreateUser(c.session, &pb.CreateUserRequest{Username: "bob", Password: "bob-password"}))
+	bob := c.login(t, "bob", "bob-password")
+	_, err = c.dql.List(bob, &pb.ListRequest{Store: g})
+	wantCode(t, err, codes.PermissionDenied)
+	must(c.dcl.Grant(c.session, &pb.GrantRequest{Username: "bob", Grant: &pb.Grant{Database: "default", Privilege: pb.Privilege_PRIVILEGE_READ}}))
+	must(c.dql.List(bob, &pb.ListRequest{Store: g}))
+}
+
+func TestAlterStoreSchema(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	g := ref("default", "g")
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: g, Engine: pb.Engine_ENGINE_GRAPH}))
+	must(c.dml.Insert(ctx, &pb.InsertRequest{Store: g, Record: &pb.Record{Id: "a", Metadata: map[string]string{"name": "a"}}}))
+
+	schema := &pb.Schema{Fields: map[string]*pb.Field{"name": {Type: pb.FieldType_FIELD_TYPE_STRING, Required: true}}}
+	resp := must(c.ddl.AlterStoreSchema(ctx, &pb.AlterStoreSchemaRequest{Store: g, Schema: schema}))
+	if f := resp.GetStore().GetSchema().GetFields()["name"]; f == nil || !f.GetRequired() || f.GetType() != pb.FieldType_FIELD_TYPE_STRING {
+		t.Fatalf("AlterStoreSchema = %v", resp.GetStore())
+	}
+	desc := must(c.ddl.DescribeStore(ctx, &pb.DescribeStoreRequest{Store: g}))
+	if desc.GetStore().GetSchema().GetFields()["name"] == nil {
+		t.Fatalf("DescribeStore = %v", desc.GetStore())
+	}
+	_, err := c.dml.Insert(ctx, &pb.InsertRequest{Store: g, Record: &pb.Record{Id: "b"}})
+	wantCode(t, err, codes.InvalidArgument)
+
+	resp = must(c.ddl.AlterStoreSchema(ctx, &pb.AlterStoreSchemaRequest{Store: g}))
+	if resp.GetStore().GetSchema() != nil {
+		t.Fatalf("schema after removal = %v", resp.GetStore().GetSchema())
+	}
+	desc = must(c.ddl.DescribeStore(ctx, &pb.DescribeStoreRequest{Store: g}))
+	if desc.GetStore().GetSchema() != nil {
+		t.Fatalf("DescribeStore after removal = %v", desc.GetStore())
+	}
+	must(c.dml.Insert(ctx, &pb.InsertRequest{Store: g, Record: &pb.Record{Id: "b"}}))
+}
+
+func TestAlterStoreSchema_errors(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	g := ref("default", "g")
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: g, Engine: pb.Engine_ENGINE_GRAPH}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("default", "v"), Engine: pb.Engine_ENGINE_HNSW}))
+	must(c.dml.Insert(ctx, &pb.InsertRequest{Store: g, Record: &pb.Record{Id: "rec-1"}}))
+	required := &pb.Schema{Fields: map[string]*pb.Field{"name": {Type: pb.FieldType_FIELD_TYPE_STRING, Required: true}}}
+
+	_, err := c.ddl.AlterStoreSchema(ctx, &pb.AlterStoreSchemaRequest{Schema: required})
+	wantCode(t, err, codes.InvalidArgument)
+	_, err = c.ddl.AlterStoreSchema(ctx, &pb.AlterStoreSchemaRequest{Store: ref("default", "nope"), Schema: required})
+	wantCode(t, err, codes.NotFound)
+
+	_, err = c.ddl.AlterStoreSchema(ctx, &pb.AlterStoreSchemaRequest{Store: g, Schema: required})
+	wantCode(t, err, codes.InvalidArgument)
+	if !strings.Contains(err.Error(), "rec-1") {
+		t.Fatalf("violation message %q does not name the record", err)
+	}
+
+	minW := 0.0
+	_, err = c.ddl.AlterStoreSchema(ctx, &pb.AlterStoreSchemaRequest{Store: ref("default", "v"), Schema: &pb.Schema{Edges: &pb.EdgeRule{MinWeight: &minW}}})
+	wantCode(t, err, codes.InvalidArgument)
+
+	reader := c.addReader(t, "rita", "default")
+	_, err = c.ddl.AlterStoreSchema(reader, &pb.AlterStoreSchemaRequest{Store: g, Schema: &pb.Schema{}})
+	wantCode(t, err, codes.PermissionDenied)
+}
+
+func TestRenameDatabase(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	g := ref("shop", "g")
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: g, Engine: pb.Engine_ENGINE_GRAPH}))
+	must(c.dml.Insert(ctx, &pb.InsertRequest{Store: g, Record: &pb.Record{Id: "a", Metadata: map[string]string{"k": "v"}}}))
+
+	must(c.ddl.RenameDatabase(ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "store2"}))
+
+	names := must(c.ddl.ListDatabases(ctx, &pb.ListDatabasesRequest{})).GetNames()
+	if !slices.Contains(names, "store2") || slices.Contains(names, "shop") {
+		t.Fatalf("ListDatabases = %v", names)
+	}
+	got := must(c.dql.Get(ctx, &pb.GetRequest{Store: ref("store2", "g"), Id: "a"}))
+	if got.GetRecord().GetMetadata()["k"] != "v" {
+		t.Fatalf("Get = %v", got)
+	}
+	_, err := c.dql.Get(ctx, &pb.GetRequest{Store: g, Id: "a"})
+	wantCode(t, err, codes.NotFound)
+}
+
+func TestRenameDatabase_grantsMove(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "g"), Engine: pb.Engine_ENGINE_GRAPH}))
+	must(c.dcl.CreateUser(ctx, &pb.CreateUserRequest{Username: "ann", Password: "ann-password"}))
+	must(c.dcl.Grant(ctx, &pb.GrantRequest{Username: "ann", Grant: &pb.Grant{Database: "shop", Privilege: pb.Privilege_PRIVILEGE_WRITE}}))
+	ann := c.login(t, "ann", "ann-password")
+
+	must(c.ddl.RenameDatabase(ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "store2"}))
+
+	must(c.dml.Insert(ann, &pb.InsertRequest{Store: ref("store2", "g"), Record: &pb.Record{Id: "x"}}))
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "g"), Engine: pb.Engine_ENGINE_GRAPH}))
+	_, err := c.dml.Insert(ann, &pb.InsertRequest{Store: ref("shop", "g"), Record: &pb.Record{Id: "x"}})
+	wantCode(t, err, codes.PermissionDenied)
+
+	for _, u := range must(c.dcl.ListUsers(ctx, &pb.ListUsersRequest{})).GetUsers() {
+		if u.GetUsername() != "ann" {
+			continue
+		}
+		if g := u.GetGrants(); len(g) != 1 || g[0].GetDatabase() != "store2" {
+			t.Fatalf("ann's grants = %v", g)
+		}
+	}
+}
+
+func TestRenameDatabase_errors(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "taken"}))
+	must(c.dcl.CreateUser(ctx, &pb.CreateUserRequest{Username: "ann", Password: "ann-password"}))
+	must(c.dcl.Grant(ctx, &pb.GrantRequest{Username: "ann", Grant: &pb.Grant{Database: "taken", Privilege: pb.Privilege_PRIVILEGE_READ}}))
+	ann := c.login(t, "ann", "ann-password")
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		req  *pb.RenameDatabaseRequest
+		want codes.Code
+	}{
+		{"not superuser", ann, &pb.RenameDatabaseRequest{Name: "shop", NewName: "x"}, codes.PermissionDenied},
+		{"empty name", ctx, &pb.RenameDatabaseRequest{NewName: "x"}, codes.InvalidArgument},
+		{"bad name", ctx, &pb.RenameDatabaseRequest{Name: "bad name", NewName: "x"}, codes.InvalidArgument},
+		{"empty new_name", ctx, &pb.RenameDatabaseRequest{Name: "shop"}, codes.InvalidArgument},
+		{"bad new_name", ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "bad name"}, codes.InvalidArgument},
+		{"same name", ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "shop"}, codes.InvalidArgument},
+		{"default", ctx, &pb.RenameDatabaseRequest{Name: "default", NewName: "x"}, codes.FailedPrecondition},
+		{"missing", ctx, &pb.RenameDatabaseRequest{Name: "nope", NewName: "x"}, codes.NotFound},
+		{"taken", ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "taken"}, codes.AlreadyExists},
+	} {
+		_, err := c.ddl.RenameDatabase(tc.ctx, tc.req)
+		if got := status.Code(err); got != tc.want {
+			t.Errorf("%s: code = %v (%v), want %v", tc.name, got, err, tc.want)
+		}
+	}
+	// A refused rename leaves the grants of the existing target alone.
+	must(c.ddl.ListStores(ann, &pb.ListStoresRequest{Database: "taken"}))
+}
+
+func TestRenameDatabase_failureKeepsGrants(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "g"), Engine: pb.Engine_ENGINE_GRAPH}))
+	ann := c.addReader(t, "ann", "shop")
+
+	dir := filepath.Join(c.server.settings.DataDirectory, "databases")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+
+	if _, err := c.ddl.RenameDatabase(ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "store2"}); err == nil {
+		t.Fatal("RenameDatabase succeeded with a read-only databases directory")
+	}
+	must(c.ddl.ListStores(ann, &pb.ListStoresRequest{Database: "shop"}))
+	_, err := c.ddl.ListStores(ann, &pb.ListStoresRequest{Database: "store2"})
+	wantCode(t, err, codes.PermissionDenied)
+	for _, u := range c.authDB.Users() {
+		if _, ok := u.Grants["store2"]; ok {
+			t.Fatalf("%s kept a grant on store2", u.Name)
+		}
+	}
+}
+
+// A rename that is rolled back never writes grants for the new name, not even
+// for a moment: users.json is not rewritten at all.
+func TestRenameDatabase_rollbackWritesNoGrants(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "g"), Engine: pb.Engine_ENGINE_GRAPH}))
+	c.addReader(t, "ann", "shop")
+	usersPath := filepath.Join(c.server.settings.DataDirectory, "users.json")
+	before, err := os.Stat(usersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(c.server.settings.DataDirectory, "databases")
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	if _, err := c.ddl.RenameDatabase(ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "store2"}); err == nil {
+		t.Fatal("RenameDatabase succeeded with a read-only databases directory")
+	}
+
+	after, err := os.Stat(usersPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("users.json was rewritten by a rename that did not take effect")
+	}
+	for _, u := range c.authDB.Users() {
+		if _, ok := u.Grants["store2"]; ok {
+			t.Fatalf("%s has a grant on store2", u.Name)
+		}
+	}
+}
+
+// If the grants cannot be copied after the rename took effect, the marker and
+// the old grants stay, and a later finishRenames moves them.
+func TestRenameDatabase_copyFailureKeepsMarker(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "g"), Engine: pb.Engine_ENGINE_GRAPH}))
+	c.addReader(t, "ann", "shop")
+
+	path := filepath.Join(c.server.settings.DataDirectory, "users.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(path)
+	os.Mkdir(path, 0o700) // saving users fails from here on
+
+	must(c.ddl.RenameDatabase(ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "store2"}))
+	if p := c.server.catalog.PendingRenames(); p["store2"] != "shop" {
+		t.Fatalf("PendingRenames = %v, want the marker kept", p)
+	}
+	annGrants := func() map[string]Privilege {
+		for _, u := range c.authDB.Users() {
+			if u.Name == "ann" {
+				return u.Grants
+			}
+		}
+		t.Fatal("no user ann")
+		return nil
+	}
+	if g := annGrants(); g["shop"] != PrivilegeRead || len(g) != 1 {
+		t.Fatalf("ann's grants after the failed copy = %v", g)
+	}
+	if !strings.Contains(c.logs.String(), "finish rename") {
+		t.Fatalf("copy failure not logged: %s", c.logs.String())
+	}
+
+	os.Remove(path)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.server.grantMu.Lock()
+	c.server.finishRenames()
+	c.server.grantMu.Unlock()
+	if p := c.server.catalog.PendingRenames(); len(p) != 0 {
+		t.Fatalf("PendingRenames = %v", p)
+	}
+	if g := annGrants(); g["store2"] != PrivilegeRead || len(g) != 1 {
+		t.Fatalf("ann's grants after finishRenames = %v", g)
+	}
+}
+
+// Once the rename took effect, a store that fails to reopen is logged and the
+// call still succeeds, so a client can tell it from a rollback.
+func TestRenameDatabase_storeErrorAfterRenameIsOK(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "g"), Engine: pb.Engine_ENGINE_GRAPH}))
+	must(c.ddl.CreateStore(ctx, &pb.CreateStoreRequest{Store: ref("shop", "bad"), Engine: pb.Engine_ENGINE_GRAPH}))
+	ann := c.addReader(t, "ann", "shop")
+	// A directory in place of the journal makes the store fail to reopen; the
+	// open store keeps its file handle until the rename closes it.
+	journal := filepath.Join(c.server.settings.DataDirectory, "databases", "shop", "bad", "graph.journal")
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(journal, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	must(c.ddl.RenameDatabase(ctx, &pb.RenameDatabaseRequest{Name: "shop", NewName: "store2"}))
+	if !strings.Contains(c.logs.String(), "rename database: store errors") {
+		t.Fatalf("store error not logged: %s", c.logs.String())
+	}
+	if p := c.server.catalog.PendingRenames(); len(p) != 0 {
+		t.Fatalf("PendingRenames = %v", p)
+	}
+	must(c.ddl.ListStores(ann, &pb.ListStoresRequest{Database: "store2"}))
+	must(c.ddl.DropStore(ctx, &pb.DropStoreRequest{Store: ref("store2", "bad")}))
+}
+
+func TestServer_finishesPendingRenamesAtStartup(t *testing.T) {
+	settings := config.Default()
+	settings.DataDirectory = t.TempDir()
+	settings.VectorDimension = 3
+	usersPath := settings.DataDirectory + "/users.json"
+
+	cat, err := catalog.Open(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth, err := OpenAuth(usersPath, adminPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must(0, cat.CreateDatabase("shop"))
+	db, err := cat.Database("shop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateStore("g", catalog.StoreOptions{Engine: store.EngineGraph}); err != nil {
+		t.Fatal(err)
+	}
+	must(0, auth.CreateUser("ann", "ann-password", false))
+	must(0, auth.Grant("ann", "shop", PrivilegeRead))
+	must(0, cat.RenameDatabase("shop", "store2"))
+	cat.Close()
+
+	cat, err = catalog.Open(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	auth, err = OpenAuth(usersPath, adminPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	New(settings, cat, auth, nil)
+
+	if p := cat.PendingRenames(); len(p) != 0 {
+		t.Fatalf("PendingRenames = %v", p)
+	}
+	for _, u := range auth.Users() {
+		if u.Name != "ann" {
+			continue
+		}
+		if u.Grants["store2"] != PrivilegeRead || len(u.Grants) != 1 {
+			t.Fatalf("ann's grants = %v", u.Grants)
+		}
+	}
+}
+
+func TestRevokeAndFinish_failedRevokeKeepsMarker(t *testing.T) {
+	c := newTestServer(t)
+	ctx := c.session
+	must(c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"}))
+	c.addReader(t, "ann", "shop")
+	must(0, c.server.catalog.RenameDatabase("shop", "store2"))
+
+	path := filepath.Join(c.server.settings.DataDirectory, "users.json")
+	os.Remove(path)
+	os.Mkdir(path, 0o700) // saving users fails from here on
+
+	c.server.revokeAndFinish("shop", "store2")
+	if p := c.server.catalog.PendingRenames(); p["store2"] != "shop" {
+		t.Fatalf("PendingRenames = %v, want the marker kept", p)
+	}
+	_, err := c.ddl.CreateDatabase(ctx, &pb.CreateDatabaseRequest{Name: "shop"})
+	if err == nil {
+		t.Fatal("the old name was released while its grants remain")
+	}
+}
+
+func TestCreateDatabase_waitsForGrantMu(t *testing.T) {
+	c := newTestServer(t)
+	c.server.grantMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.ddl.CreateDatabase(c.session, &pb.CreateDatabaseRequest{Name: "late"})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		c.server.grantMu.Unlock()
+		t.Fatalf("CreateDatabase finished while grantMu was held: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	c.server.grantMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }

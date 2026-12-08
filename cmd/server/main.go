@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/fredcamps/charmego/internal/catalog"
+	"github.com/fredcamps/charmego/internal/changefeed"
 	"github.com/fredcamps/charmego/internal/config"
 	"github.com/fredcamps/charmego/internal/server"
 )
@@ -44,7 +45,8 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	cat, err := catalog.Open(settings)
+	broker := changefeed.NewBroker()
+	cat, err := catalog.Open(settings, catalog.WithBroker(broker))
 	if err != nil {
 		return err
 	}
@@ -52,12 +54,13 @@ func run(configPath string, log *slog.Logger) error {
 	if err != nil {
 		return errors.Join(err, cat.Close())
 	}
+	auth.SetBroker(broker)
 	listener, err := net.Listen("tcp", settings.Addr())
 	if err != nil {
 		return errors.Join(err, cat.Close())
 	}
 
-	srv := server.New(settings, cat, auth, log)
+	srv := server.New(settings, cat, auth, log, server.WithBroker(broker))
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 	served := make(chan error, 1)

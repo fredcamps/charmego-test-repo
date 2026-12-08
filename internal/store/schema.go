@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fredcamps/charmego/internal/fsutil"
@@ -243,8 +245,11 @@ func (s *Schema) apply(rec Record) (Record, error) {
 	return rec, nil
 }
 
-// clone returns a deep copy of s.
+// clone returns a deep copy of s; nil for nil.
 func (s *Schema) clone() *Schema {
+	if s == nil {
+		return nil
+	}
 	c := &Schema{AllowUnknown: s.AllowUnknown}
 	if s.Fields != nil {
 		c.Fields = make(map[string]Field, len(s.Fields))
@@ -276,10 +281,23 @@ func (s *Schema) encode() []byte {
 
 // --- Store integration ---
 
-// schemaStore checks every write of the wrapped store against a schema.
+// schemaStore checks every write of the wrapped store against its schema.
+// [Open] wraps every store in one, even without a schema, so [SetSchema]
+// can change the schema later.
+//
+// Specification:
+//   - A nil schema passes writes through unchanged.
+//   - Insert, Upsert, Update and Apply hold mu's read lock from the schema
+//     check through the inner write; SetSchema holds the write lock, so no
+//     write is checked against one schema and stored under another.
+//   - schema is read without mu by [SchemaOf], so describing a store never
+//     waits for a schema change in progress.
 type schemaStore struct {
 	Store
-	schema *Schema
+	schemaFile string // see schemaPath; "" for an in-memory store
+	mu         sync.RWMutex
+	schema     atomic.Pointer[Schema] // nil: no schema; stored under mu
+	closed     atomic.Bool
 }
 
 // analyticalSchemaStore is a schemaStore over an [Analytical] store.
@@ -293,8 +311,10 @@ var (
 	_ Analytical = (*analyticalSchemaStore)(nil)
 )
 
-func withSchema(inner Store, schema *Schema) Store {
-	s := &schemaStore{Store: inner, schema: schema}
+// withSchema wraps inner, opened from cfg, with schema (nil for none).
+func withSchema(inner Store, schema *Schema, cfg Config) Store {
+	s := &schemaStore{Store: inner, schemaFile: schemaPath(cfg)}
+	s.schema.Store(schema)
 	if analytical, ok := inner.(Analytical); ok {
 		return &analyticalSchemaStore{schemaStore: s, analytical: analytical}
 	}
@@ -306,25 +326,128 @@ func (s *schemaStore) Upsert(rec Record) error { return s.write(rec, s.Store.Ups
 func (s *schemaStore) Update(rec Record) error { return s.write(rec, s.Store.Update) }
 
 func (s *schemaStore) write(rec Record, op func(Record) error) error {
-	checked, err := s.schema.apply(rec)
-	if err != nil {
-		return err
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if schema := s.schema.Load(); schema != nil {
+		checked, err := schema.apply(rec)
+		if err != nil {
+			return err
+		}
+		rec = checked
 	}
-	return op(checked)
+	return op(rec)
+}
+
+// Close closes the wrapped store. It does not take mu: a caller may close a
+// store while holding a lock that a SetSchema commit callback waits for.
+func (s *schemaStore) Close() error {
+	s.closed.Store(true)
+	return s.Store.Close()
+}
+
+func (s *schemaStore) scanRecords(fn func(Record) error) error {
+	return s.Store.(recordScanner).scanRecords(fn)
 }
 
 func (s *analyticalSchemaStore) Snapshot() (*olap.Snapshot, error) { return s.analytical.Snapshot() }
 
-// SchemaOf returns a copy of the schema of s, or nil if s has none.
-func SchemaOf(s Store) *Schema {
+// schemaStoreOf returns the schema wrapper of s, or nil if s was not
+// returned by [Open].
+func schemaStoreOf(s Store) *schemaStore {
 	switch s := s.(type) {
 	case *schemaStore:
-		return s.schema.clone()
+		return s
 	case *analyticalSchemaStore:
-		return s.schema.clone()
+		return s.schemaStore
 	default:
 		return nil
 	}
+}
+
+// SchemaOf returns a copy of the schema of s, or nil if s has none.
+func SchemaOf(s Store) *Schema {
+	if w := schemaStoreOf(s); w != nil {
+		return w.schema.Load().clone()
+	}
+	return nil
+}
+
+// SetSchema changes the schema of s, a store returned by [Open], in place;
+// a nil schema removes it.
+//
+// Specification:
+//   - Writes to s wait while SetSchema runs; reads and deletes do not.
+//   - A schema equal to the current one (or nil for a store without one)
+//     changes nothing and does not call commit.
+//   - Every stored record must satisfy the new schema; otherwise nothing
+//     changes and commit is not called.
+//   - Then, in order: commit is called (if not nil), the schema file of a
+//     durable store is written, and the new schema takes effect. If commit
+//     fails, nothing else runs and the old schema stays in effect. Once
+//     commit has succeeded the new schema takes effect even if writing the
+//     schema file fails, and that I/O error is returned: the caller's record
+//     (catalog.json) already holds the new schema, which overrides the stale
+//     file, and the next open rewrites the file.
+//   - A nil schema reverses the first two steps: the schema file is removed
+//     before commit is called. Opening a store with no schema in the
+//     catalog falls back to the file, so a file that outlived the commit
+//     would bring the old schema back; if the removal fails, commit is not
+//     called. If commit then fails, the file is gone but the old schema
+//     stays in effect, and the next open writes it again.
+//
+// Errors:
+//   - [ErrInvalid] if the schema is invalid or has edge rules on a vector
+//     engine, stored records violate it (the first few are named), or s was
+//     not returned by [Open].
+//   - [ErrClosed] if s is closed.
+//   - The error of commit, unchanged.
+//   - Any I/O error writing or removing the schema file (a write error comes
+//     after commit, with the new schema in effect).
+func SetSchema(s Store, schema *Schema, commit func() error) error {
+	w := schemaStoreOf(s)
+	if w == nil {
+		return fmt.Errorf("%w: store was not returned by store.Open", ErrInvalid)
+	}
+	schema = schema.clone()
+	if schema != nil {
+		if err := checkSchemaForEngine(schema, w.Engine()); err != nil {
+			return err
+		}
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed.Load() {
+		return ErrClosed
+	}
+	current := w.schema.Load()
+	if current == nil && schema == nil ||
+		current != nil && schema != nil && bytes.Equal(current.encode(), schema.encode()) {
+		return nil
+	}
+	if schema != nil {
+		if err := checkStoredRecords(w.Store, schema); err != nil {
+			return err
+		}
+	}
+	if schema == nil && w.schemaFile != "" {
+		if err := os.Remove(w.schemaFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("store: remove schema: %w", err)
+		}
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return err
+		}
+	}
+	var writeErr error
+	if schema != nil && w.schemaFile != "" {
+		if err := fsutil.WriteFileAtomic(w.schemaFile, schema.encode()); err != nil {
+			writeErr = fmt.Errorf("store: write schema: %w", err)
+		}
+	}
+	w.schema.Store(schema)
+	return writeErr
 }
 
 // recordScanner is implemented by every engine, to check stored records

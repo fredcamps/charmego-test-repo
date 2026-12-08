@@ -1,10 +1,12 @@
 package server
 
 import (
+	"encoding/base64"
 	"fmt"
 	"maps"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/fredcamps/charmego/internal/catalog"
 	"github.com/fredcamps/charmego/internal/config"
@@ -19,6 +21,8 @@ const (
 	maxWorkers       = 1024   // ShortestPath workers
 	maxPageRankIters = 10_000 // PageRank max_iterations
 	maxBatch         = 1_000  // Batch operations
+	maxPageSize      = 1_000  // List page_size
+	defaultPageSize  = 100    // List page_size 0
 )
 
 // This file holds the strict half of the contract: every request is checked
@@ -269,4 +273,33 @@ func toOps(ops []*pb.Operation) ([]store.Op, error) {
 		}
 	}
 	return out, nil
+}
+
+const pageTokenPrefix = "v1:"
+
+// validatePage checks the paging fields of a List request and returns the
+// page size to use (the default for 0) and the ID to list after ("" for the
+// first page).
+func validatePage(pageSize uint32, token string) (size int, after string, err error) {
+	if pageSize > maxPageSize {
+		return 0, "", invalid("page_size: must be 0-%d, got %d", maxPageSize, pageSize)
+	}
+	size = int(pageSize)
+	if size == 0 {
+		size = defaultPageSize
+	}
+	if token == "" {
+		return size, "", nil
+	}
+	raw, decodeErr := base64.RawURLEncoding.DecodeString(token)
+	id, ok := strings.CutPrefix(string(raw), pageTokenPrefix)
+	if decodeErr != nil || !ok || id == "" {
+		return 0, "", invalid("page_token: malformed")
+	}
+	return size, id, nil
+}
+
+// pageToken encodes the ID of the last record of a page.
+func pageToken(lastID string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(pageTokenPrefix + lastID))
 }

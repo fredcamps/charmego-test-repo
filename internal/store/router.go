@@ -104,6 +104,15 @@ func (r *Router) Get(route, id string) (rec Record, err error) {
 	return rec, err
 }
 
+// List routes [Store.List] to route.
+func (r *Router) List(route, after string, limit int) (recs []Record, err error) {
+	err = r.with(route, func(s Store) error {
+		recs, err = s.List(after, limit)
+		return err
+	})
+	return recs, err
+}
+
 // Search routes [Store.Search] to route.
 func (r *Router) Search(route string, q Query) (hits []Hit, err error) {
 	err = r.with(route, func(s Store) error {

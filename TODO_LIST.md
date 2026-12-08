@@ -44,10 +44,11 @@ needed before production, **P3** is an improvement.
 
 - [ ] **P1** Lock the data directory with an OS file lock, so two processes
       cannot open it at once and corrupt it.
-- [ ] **P2** Change the schema of an existing store through the catalog
-      (`Database.AlterSchema`). In-memory stores cannot be closed and
+- [x] **P2** Change the schema of an existing store through the catalog
+      (`Database.AlterStoreSchema`). In-memory stores cannot be closed and
       reopened without losing data, so this needs an in-place path.
-- [ ] **P3** Rename databases and stores.
+- [x] **P3** Rename databases.
+- [ ] **P3** Rename stores.
 - [ ] **P3** Remove `config.Settings.StoreConfig`, or align its layout
       (`data/<engine>/<name>`) with the catalog layout
       (`data/databases/<db>/<store>/`), so there is one way to place store
@@ -107,8 +108,8 @@ Design: [docs/superpowers/specs/2026-12-04-web-ui-design.md](docs/superpowers/sp
 (revision 2, approved 2026-12-04): a separate Go web backend
 (`web-ui/backend`) serving the React app, JSON API and SSE live events.
 
-- [ ] **P2** `QueryService.List`: paged, ID-ordered listing for every engine.
-- [ ] **P2** Change capture (every changed record, reported by the engines on
+- [x] **P2** `QueryService.List`: paged, ID-ordered listing for every engine.
+- [x] **P2** Change capture (every changed record, reported by the engines on
       commit) and `MonitorService` (`Health`, `Stats`, `Watch`, catalog feed).
 - [ ] **P2** `charmego-webui` backend: encrypted cookie sessions, CSRF
       header, generic JSON RPC endpoint, SSE with per-session fan-out.

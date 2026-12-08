@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -213,7 +214,7 @@ func TestStoreConfig(t *testing.T) {
 	s.DataDirectory = "/data"
 
 	graph, err := s.StoreConfig("users", "")
-	if err != nil || graph != (store.Config{Name: "users", Engine: store.EngineGraph, Path: filepath.Join("/data", "graph", "users.journal")}) {
+	if err != nil || !reflect.DeepEqual(graph, store.Config{Name: "users", Engine: store.EngineGraph, Path: filepath.Join("/data", "graph", "users.journal")}) {
 		t.Fatalf("default engine config = (%+v, %v)", graph, err)
 	}
 
